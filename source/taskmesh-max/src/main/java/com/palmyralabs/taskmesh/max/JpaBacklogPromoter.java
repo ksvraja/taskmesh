@@ -17,7 +17,9 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
 
 /**
  * Throttled {@link BacklogPromoter} — {@link #onEnqueue} is a no-op (this
@@ -244,7 +246,10 @@ public class JpaBacklogPromoter implements BacklogPromoter {
             // the same one-winner UPDATE the claim path uses: the loser's UPDATE touches 0 rows and
             // it takes the next slice on its following cycle, having written nothing.
             List<String> candidateIds = candidates.stream().map(TmTaskEntity::getTaskId).toList();
-            int won = taskRepository.stampPromoted(taskType, candidateIds, now);
+            // Pruning hint only (see stampPromoted): oldest-first slices usually span 1-3 keys.
+            Set<String> partitionKeys = candidates.stream().map(TmTaskEntity::getPartitionKey)
+                    .collect(Collectors.toSet());
+            int won = taskRepository.stampPromoted(taskType, partitionKeys, candidateIds, now);
             if (won == 0) {
                 log.debug("Promotion of {} lost the whole slice to a peer node; taking the next one next cycle", taskType);
                 return 0;
@@ -260,7 +265,7 @@ public class JpaBacklogPromoter implements BacklogPromoter {
             // That is what gives every node its own low..high of available work, and means a node
             // only ever claims rows reserved to itself — no cross-node claim contention at all.
             // The reservation window still lets a peer steal the set if this node dies.
-            int inserted = inFlightRepository.insertPromotedSlice(taskType, candidateIds, now, nodeId,
+            int inserted = inFlightRepository.insertPromotedSlice(taskType, partitionKeys, candidateIds, now, nodeId,
                     TmTaskEntities.UNBOUNDED_MAX_RETRIES);
             if (window != null) {
                 // The window has to know what we added, or the next cycle reads our own promotion

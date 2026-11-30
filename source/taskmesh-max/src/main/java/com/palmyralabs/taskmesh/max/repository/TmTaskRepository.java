@@ -12,6 +12,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -104,9 +105,16 @@ public interface TmTaskRepository extends JpaRepository<TmTaskEntity, Partitione
      * precision and is supplied by the caller, so
      * {@code TmInFlightRepository.insertPromotedSlice} can select exactly the rows this call won
      * by matching on it, without a second round trip per row.
+     *
+     * <p>{@code partitionKeys} is the distinct set of the slice's partition keys. It is redundant as
+     * a filter — {@code taskId} already identifies the rows — and exists purely so Postgres can
+     * prune: without it, a {@code tm_task} physically partitioned on {@code partition_key} probes
+     * every {@code taskId} in every partition (slice size × partition count index lookups).
      */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE TmTaskEntity t SET t.promotedAt = :now "
-            + "WHERE t.taskType = :taskType AND t.taskId IN :taskIds AND t.promotedAt IS NULL")
-    int stampPromoted(@Param("taskType") String taskType, @Param("taskIds") List<String> taskIds, @Param("now") Instant now);
+            + "WHERE t.taskType = :taskType AND t.partitionKey IN :partitionKeys "
+            + "AND t.taskId IN :taskIds AND t.promotedAt IS NULL")
+    int stampPromoted(@Param("taskType") String taskType, @Param("partitionKeys") Collection<String> partitionKeys,
+                      @Param("taskIds") List<String> taskIds, @Param("now") Instant now);
 }

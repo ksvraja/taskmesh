@@ -11,6 +11,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -198,11 +199,13 @@ public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, Ta
             + "SELECT t.task_type, t.task_id, t.partition_key, 'QUEUED', :nodeId, "
             + "t.attempt_count + 1, -1, :maxRetries, :now, :now, :now "
             + "FROM tm_task t "
-            + "WHERE t.task_type = :taskType AND t.task_id IN :taskIds AND t.promoted_at = :now "
+            + "WHERE t.task_type = :taskType AND t.partition_key IN :partitionKeys "
+            + "AND t.task_id IN :taskIds AND t.promoted_at = :now "
             + "AND NOT EXISTS (SELECT 1 FROM tm_in_flight f "
             + "                WHERE f.task_type = t.task_type AND f.task_id = t.task_id)",
             nativeQuery = true)
-    int insertPromotedSlice(@Param("taskType") String taskType, @Param("taskIds") List<String> taskIds,
+    int insertPromotedSlice(@Param("taskType") String taskType, @Param("partitionKeys") Collection<String> partitionKeys,
+                             @Param("taskIds") List<String> taskIds,
                              @Param("now") Instant now, @Param("nodeId") String nodeId,
                              @Param("maxRetries") int maxRetries);
 
