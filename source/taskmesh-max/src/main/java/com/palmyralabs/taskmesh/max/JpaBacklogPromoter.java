@@ -175,6 +175,36 @@ public class JpaBacklogPromoter implements BacklogPromoter {
         // no-op — hot-row creation happens later, in bounded batches, from promote().
     }
 
+    /**
+     * Promotes this one task now, outside the window: the same two steps as a
+     * {@link #promote} slice — stamp {@code promoted_at} (the one-winner gate),
+     * then create the hot row reserved to {@code nodeId} — for a slice of one.
+     * Runs in the caller's transaction (the engine's enqueue), so the cold and
+     * hot rows commit together.
+     *
+     * <p>Deliberately not window-accounted: a priority task is an operator
+     * action, and making it wait for the window to drain is exactly what
+     * {@code executePriority} exists to avoid. One extra row over the window.
+     *
+     * <p>Already promoted (a re-issued priority call for a task that is
+     * already hot) stamps 0 rows and does nothing.
+     */
+    @Override
+    public void onPriorityEnqueue(TaskRef taskRef, String nodeId) {
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        Set<String> partitionKeys = Set.of(taskRef.partitionKey());
+        List<String> ids = List.of(taskRef.taskId());
+        if (taskRepository.stampPromoted(taskRef.taskType(), partitionKeys, ids, now) == 0) {
+            return;
+        }
+        int inserted = inFlightRepository.insertPromotedSlice(taskRef.taskType(), partitionKeys, ids, now, nodeId,
+                TmTaskEntities.UNBOUNDED_MAX_RETRIES);
+        if (window != null) {
+            window.promoted(inserted);
+        }
+        log.debug("Priority-promoted {} for node {}", taskRef, nodeId);
+    }
+
     @Override
     public int promote(String taskType, Instant now, int limit) {
         // Silence is a bug: an undersized batch cannot refill the window in one cycle, which

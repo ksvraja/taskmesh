@@ -329,6 +329,59 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
         // claim() operates on tm_in_flight; that tradeoff belongs to the
         // BacklogPromoter implementation, not this call site.
         persist(taskRef);
+        offerToPriorityLane(taskRef);
+    }
+
+    /**
+     * One transaction for the whole list: the ledger's cold rows and the
+     * promoter's {@code onEnqueue} hook, exactly as {@link #persist} does for
+     * one task. A lost insert race inside the batch marks the transaction
+     * rollback-only, so on {@link DuplicateEnqueueException} the batch is
+     * re-done task by task through {@link #persist}, which tolerates the race
+     * per task. No execution-queue push: the poller / promoter picks the tasks
+     * up.
+     */
+    @Override
+    public void enqueueAll(java.util.Collection<TaskRef> taskRefs) {
+        if (taskRefs.isEmpty()) {
+            return;
+        }
+        String nodeId = nodeInfoProvider.nodeId();
+        try {
+            transactionRunner.call(() -> {
+                for (TaskRef taskRef : taskRefs) {
+                    taskLedger.enqueue(taskRef);
+                    backlogPromoter.onEnqueue(taskRef, nodeId);
+                }
+                return null;
+            });
+        } catch (DuplicateEnqueueException e) {
+            log.debug("Bulk enqueue of {} tasks lost a race on {}; re-doing them one by one", taskRefs.size(),
+                    e.getMessage());
+            taskRefs.forEach(this::persist);
+        }
+    }
+
+    /**
+     * {@link #execute} with the hot row created immediately — see the
+     * interface javadoc. The promoter decides how ({@code onPriorityEnqueue});
+     * a non-throttling promoter already creates it in {@code onEnqueue}.
+     */
+    @Override
+    public void executePriority(TaskRef taskRef) {
+        try {
+            transactionRunner.call(() -> {
+                taskLedger.enqueue(taskRef);
+                backlogPromoter.onPriorityEnqueue(taskRef, nodeInfoProvider.nodeId());
+                return null;
+            });
+        } catch (DuplicateEnqueueException e) {
+            log.debug("Concurrent enqueue of {} lost the race; the other caller's rows stand", taskRef);
+        }
+        offerToPriorityLane(taskRef);
+    }
+
+    private void offerToPriorityLane(TaskRef taskRef) {
         if (!inFlightSet.add(taskRef)) {
             return;
         }
@@ -516,7 +569,7 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
         Duration timeout = timeoutPolicy.timeoutFor(taskRef.taskType());
         Instant deadline = Instant.now().plus(timeout);
         DefaultTaskContext ctx = new DefaultTaskContext(taskRef, counters, payloadProvider, heartbeatStrategy, pauseController,
-                () -> shutdownRequested, transactionRunner);
+                () -> shutdownRequested, transactionRunner, schedulingConfig.getRenewIntervalMillis());
         recordHistory(new HistoryEvent(taskRef, counters.attemptCount(), counters.retryCount(), HistoryEventType.STARTED, null, Instant.now(), nodeInfoProvider.nodeId()));
 
         // Phase 4 — Execution

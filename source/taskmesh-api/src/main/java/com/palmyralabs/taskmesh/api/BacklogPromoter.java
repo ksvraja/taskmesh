@@ -22,6 +22,18 @@ public interface BacklogPromoter {
     void onEnqueue(TaskRef taskRef, String nodeId);
 
     /**
+     * Called instead of {@link #onEnqueue} for a priority enqueue
+     * ({@code TaskMeshEngine.executePriority}), inside the same transaction as
+     * the {@code tm_task} write. Must leave the task claimable by
+     * {@code nodeId} when it returns, bypassing any throttling — this one task
+     * only. Default: {@link #onEnqueue}, which is already immediate for
+     * non-throttling promoters.
+     */
+    default void onPriorityEnqueue(TaskRef taskRef, String nodeId) {
+        onEnqueue(taskRef, nodeId);
+    }
+
+    /**
      * Called periodically by the engine. Promotes up to {@code limit}
      * still-backlogged tasks of {@code taskType} to hot {@code tm_in_flight}
      * rows and returns how many were promoted.

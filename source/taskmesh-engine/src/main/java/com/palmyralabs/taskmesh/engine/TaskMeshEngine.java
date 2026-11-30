@@ -116,11 +116,43 @@ public interface TaskMeshEngine {
     void enqueue(TaskRef taskRef);
 
     /**
+     * Bulk {@link #enqueue}: persists every task in <b>one transaction</b>
+     * (one commit for the whole list, instead of one per task), and does not
+     * push them into the execution queue — the poller / backlog promoter picks
+     * them up, as it does for any enqueue that finds the queue busy. For bulk
+     * intake (an upload batch submitting hundreds of tasks at a time). Joins
+     * the caller's transaction if there is one.
+     *
+     * <p>Default: {@link #enqueue} per task, for engines without a
+     * transaction-aware implementation.
+     */
+    default void enqueueAll(java.util.Collection<TaskRef> taskRefs) {
+        taskRefs.forEach(this::enqueue);
+    }
+
+    /**
      * Priority entry point — external API. Persists (same durability
      * guarantee as {@link #enqueue}) and pushes directly into the execution
      * queue's priority lane for immediate pickup (D25).
      */
     void execute(TaskRef taskRef);
+
+    /**
+     * Like {@link #execute}, but the task is made <b>claimable at once</b>: its
+     * hot {@code tm_in_flight} row is created in the same transaction as the
+     * cold row ({@link BacklogPromoter#onPriorityEnqueue}), ahead of any
+     * throttled backlog promotion. With a throttling promoter, {@link #execute}
+     * pushes into the priority lane before the hot row exists, the claim
+     * fails, and the task waits for the poller behind the whole backlog
+     * (oldest first). Use for operator actions that must start promptly while
+     * bulk work is running. Priority still cannot pre-empt running work: the
+     * task takes the next free worker.
+     *
+     * <p>Default: same as {@link #execute}, for engines without a promoter.
+     */
+    default void executePriority(TaskRef taskRef) {
+        execute(taskRef);
+    }
 
     static Builder builder() {
         return new Builder();
