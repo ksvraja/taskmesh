@@ -21,6 +21,25 @@ public class TaskmeshProperties {
     private WorkloadProfile profile = WorkloadProfile.HIGH_VOLUME;
 
     private long leaseSeconds = 300;
+
+    /**
+     * Minimum seconds between lease renewals of one running task (checkpoints in
+     * between skip the renewal). -1 (default) = half of {@link #leaseSeconds}, the
+     * documented half-time renewal; 0 = renew on every checkpoint. Must be below
+     * {@link #leaseSeconds} — see {@link #renewIntervalMillis()}.
+     */
+    private long renewIntervalSeconds = -1;
+
+    /** The effective renewal interval, validated against the lease. */
+    public long renewIntervalMillis() {
+        long seconds = renewIntervalSeconds < 0 ? leaseSeconds / 2 : renewIntervalSeconds;
+        if (seconds >= leaseSeconds) {
+            throw new IllegalStateException("taskmesh.renew-interval-seconds (" + seconds
+                    + ") must be below taskmesh.lease-seconds (" + leaseSeconds
+                    + "), or a running task would let its own lease expire");
+        }
+        return seconds * 1000L;
+    }
     private long reclaimSeconds = 60;
     private long affinitySeconds = 150;
     private long claimTimeoutSeconds = 300;

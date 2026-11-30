@@ -42,9 +42,22 @@ class DefaultTaskContext implements TaskContext {
 
     private volatile boolean ownershipValid = true;
 
+    /** 0 = renew on every checkpoint. See SchedulingConfig#renewIntervalMillis. */
+    private final long renewIntervalNanos;
+    /** The claim that started this execution set the lease, so it counts as the first renewal. */
+    private long lastRenewNanos = System.nanoTime();
+
     DefaultTaskContext(TaskRef taskRef, AttemptCounters counters, PayloadProvider payloadProvider, HeartbeatStrategy heartbeatStrategy,
                         PauseController pauseController, BooleanSupplier shutdownRequested,
                         TransactionRunner transactionRunner) {
+        this(taskRef, counters, payloadProvider, heartbeatStrategy, pauseController, shutdownRequested,
+                transactionRunner, 0L);
+    }
+
+    DefaultTaskContext(TaskRef taskRef, AttemptCounters counters, PayloadProvider payloadProvider, HeartbeatStrategy heartbeatStrategy,
+                        PauseController pauseController, BooleanSupplier shutdownRequested,
+                        TransactionRunner transactionRunner, long renewIntervalMillis) {
+        this.renewIntervalNanos = Math.max(0L, renewIntervalMillis) * 1_000_000L;
         this.taskRef = taskRef;
         this.counters = counters;
         this.payloadProvider = payloadProvider;
@@ -107,12 +120,22 @@ class DefaultTaskContext implements TaskContext {
         if (!ownershipValid) {
             return;
         }
+        // Throttled: renew only once renewIntervalNanos has passed since the claim or the
+        // last renewal. A lease is lost only after it expires unrenewed, and terminal writes
+        // are fenced by node_id, so learning of a loss at the next renewal instead of the
+        // next checkpoint changes nothing that matters.
+        long now = System.nanoTime();
+        if (renewIntervalNanos > 0 && now - lastRenewNanos < renewIntervalNanos) {
+            return;
+        }
         // Its own short transaction: the renewal reaches ClaimStrategy#renew, which opens none of
         // its own, and a checkpoint fires in the middle of the processor's work where no engine
         // transaction is (or should be) open.
         RenewOutcome outcome = transactionRunner.call(() -> heartbeatStrategy.onCheckpoint(taskRef));
         if (outcome == RenewOutcome.LOST) {
             ownershipValid = false;
+        } else {
+            lastRenewNanos = now;
         }
     }
 

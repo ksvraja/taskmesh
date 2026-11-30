@@ -39,6 +39,19 @@ public class SchedulingConfig {
     @Builder.Default
     private int queueCapacity = 100;
 
+    /**
+     * Minimum time between lease renewals of one running task. A task checkpoints
+     * often (the toolkit's processor: before every document), and each renewal is
+     * an UPDATE plus a commit; renewing on every checkpoint doubled the commit count
+     * of a document-heavy workload for no benefit while the lease is minutes long.
+     * The claim itself counts as the first renewal. 0 = renew on every checkpoint
+     * (the behaviour before this setting existed). Must stay well below the lease
+     * duration; the Spring starter derives half the lease by default and refuses
+     * an interval at or above it.
+     */
+    @Builder.Default
+    private long renewIntervalMillis = 0;
+
     @Builder.Default
     private int batchSize = 50;
 

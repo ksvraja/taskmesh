@@ -103,6 +103,7 @@ final class ProfileFactories {
                 .initialPoolSize(properties.getInitialPoolSize())
                 .batchSize(properties.getBatchSize())
                 .queryIntervalSeconds(properties.getQueryIntervalSeconds())
+                .renewIntervalMillis(properties.renewIntervalMillis())
                 .queueCapacity(properties.getQueueCapacity())
                 .adaptivePolling(properties.isAdaptivePolling())
                 .pollMinMillis(properties.getPollMinMillis())
