@@ -340,7 +340,9 @@ public class JpaBacklogPromoter implements BacklogPromoter {
             if (buckets.get(i).isEmpty()) {
                 continue;
             }
-            int limit = (int) Math.round(weightedRows * bucketWeight[i] / sum);
+            // Rounded down, so the buckets never take the discovery rows (2026-12-01: rounding
+            // up let small fills leave the discovery query with nothing, and new partitions waited).
+            int limit = (int) Math.floor(weightedRows * bucketWeight[i] / sum);
             if (limit <= 0) {
                 continue;
             }
@@ -348,10 +350,12 @@ public class JpaBacklogPromoter implements BacklogPromoter {
             out.addAll(fetchUnpromotedIn(taskType, buckets.get(i), limit));
             allotted += limit;
         }
-        if (discover && need > allotted) {
+        if (discover) {
+            // Always at least the discovery share — never less than one row — whatever the buckets took.
+            int discovery = Math.max(1, Math.max(need - weightedRows, need - allotted));
             Set<String> exclude = new HashSet<>(held);
             exclude.addAll(known.keySet());
-            out.addAll(fetchUnpromoted(taskType, exclude, need - allotted));
+            out.addAll(fetchUnpromoted(taskType, exclude, discovery));
         }
         return out;
     }

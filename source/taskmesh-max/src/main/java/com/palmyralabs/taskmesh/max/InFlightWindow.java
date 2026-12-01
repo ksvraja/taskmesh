@@ -169,11 +169,20 @@ final class InFlightWindow {
             return;
         }
         double rate = 0.5 * (rateA + rateB);
+        int previousHigh = high;
         low = clamp(rate * LOW_HORIZON_SECONDS * widening);
         // Derive high from the *clamped* low, so the hysteresis band survives the floor. Clamping
         // both independently collapsed them onto the floor whenever demand was lower than the
         // configured low, leaving low == high and no band at all.
         high = (int) Math.min(ceilingRows, Math.max(low, Math.round(low * HIGH_FACTOR)));
+        // At most double per cycle (2026-12-01): the rate is the mean of only two samples, and right
+        // after a restart one inflated sample asked for ~10,000 rows at once (bench E57). A real rise
+        // still arrives within a few cycles; a one-sample spike cannot become one huge fill.
+        long maxHigh = Math.min(ceilingRows, Math.max(coldHigh(), 2L * Math.max(1, previousHigh)));
+        if (high > maxHigh) {
+            high = (int) maxHigh;
+            low = Math.max(floorRows, Math.min(low, (int) Math.round(high / HIGH_FACTOR)));
+        }
     }
 
     private int coldHigh() {

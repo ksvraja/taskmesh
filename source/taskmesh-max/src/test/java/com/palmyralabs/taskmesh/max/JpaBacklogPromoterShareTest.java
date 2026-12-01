@@ -146,6 +146,22 @@ class JpaBacklogPromoterShareTest {
         assertEquals(12L, f.get("P3"), "the remaining 2%, found by NOT IN the weighted partitions");
     }
 
+    /**
+     * A small fill (2026-12-01, bench E57): rounding the bucket shares up used to leave the
+     * discovery query nothing, so a new partition waited promotion after promotion.
+     */
+    @Test
+    void aSmallFillStillLeavesRoomForDiscovery() throws InterruptedException {
+        enqueue("P1", 800);
+        enqueue("P2", 800);
+        enqueue("P3", 800);
+        enqueue("NEW", 50);
+        // 1.0 / 0.55 / 0.3 fall in three buckets whose rounded-up shares of 98% would fill all 25 rows
+        promoter.setPartitionWeights(weights(Map.of("P1", 1.0, "P2", 0.55, "P3", 0.3)));
+        promoter.promote("T", Instant.now(), 25);
+        assertTrue(inFlight().getOrDefault("NEW", 0L) >= 1, "discovery always gets a row: " + inFlight());
+    }
+
     /** Partitions of similar weight share one bucket query; oldest first within it. */
     @Test
     void partitionsOfSimilarWeightShareABucket() throws InterruptedException {

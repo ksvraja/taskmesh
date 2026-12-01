@@ -66,6 +66,18 @@ class InFlightWindowTest {
         assertEquals(4.0, ratio, 0.01, "high = 4 x low: a 10-40 s window");
     }
 
+    /** A one-sample spike (bench E57 after a restart) may at most double the window per cycle. */
+    @Test
+    void aRateSpikeAtMostDoublesTheWindowPerCycle() {
+        InFlightWindow window = window();
+        run(window, 50, 6, 2_000, 1);               // steady: 10 rows/s
+        int before = window.high();
+        window.observe(0, 7L * INTERVAL * SECOND);   // the level collapses at once: a huge apparent rate
+        window.observe(0, 8L * INTERVAL * SECOND);
+        assertTrue(window.high() <= 2 * before * 2, "two cycles, at most 4x: " + before + " -> " + window.high());
+        assertTrue(window.low() <= window.high(), "low stays under high");
+    }
+
     @Test
     void wideningStartsAtTheSpecifiedSeed() {
         assertEquals(1.6, InFlightWindow.INITIAL_WIDENING, 0.001);
