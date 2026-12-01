@@ -45,6 +45,23 @@ final class ProfileFactories {
     /** Result also implements {@link com.palmyralabs.taskmesh.api.TaskLedger} — callers needing both cast the same instance, never build two. */
     static ClaimStrategy claimStrategy(TaskmeshProperties properties,
                                         TmTaskRepository taskRepository, TmInFlightRepository inFlightRepository,
+                                        TransactionTemplate transactionTemplate, NodeInfoProvider nodeInfoProvider, RetryPolicy retryPolicy,
+                                        com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter) {
+        PartitionedTaskLedger ledger = claimStrategyUnfiltered(properties, taskRepository, inFlightRepository,
+                transactionTemplate, nodeInfoProvider, retryPolicy);
+        ledger.setPartitionHoldFilter(holdFilter);
+        return ledger;
+    }
+
+    static ClaimStrategy claimStrategy(TaskmeshProperties properties,
+                                        TmTaskRepository taskRepository, TmInFlightRepository inFlightRepository,
+                                        TransactionTemplate transactionTemplate, NodeInfoProvider nodeInfoProvider, RetryPolicy retryPolicy) {
+        return claimStrategyUnfiltered(properties, taskRepository, inFlightRepository, transactionTemplate,
+                nodeInfoProvider, retryPolicy);
+    }
+
+    private static PartitionedTaskLedger claimStrategyUnfiltered(TaskmeshProperties properties,
+                                        TmTaskRepository taskRepository, TmInFlightRepository inFlightRepository,
                                         TransactionTemplate transactionTemplate, NodeInfoProvider nodeInfoProvider, RetryPolicy retryPolicy) {
         return new PartitionedTaskLedger(taskRepository, inFlightRepository, transactionTemplate, nodeInfoProvider, retryPolicy,
                 Duration.ofSeconds(properties.getLeaseSeconds()), Duration.ofSeconds(properties.getReclaimSeconds()),
@@ -76,6 +93,26 @@ final class ProfileFactories {
      * {@code EAGER} stays the default, so an existing deployment sees no change.
      */
     static BacklogPromoter backlogPromoter(TaskmeshProperties properties, TmTaskRepository taskRepository,
+                                            TmInFlightRepository inFlightRepository, TransactionTemplate transactionTemplate,
+                                            ClaimStrategy claimStrategy, NodeInfoProvider nodeInfoProvider) {
+        return backlogPromoter(properties, taskRepository, inFlightRepository, transactionTemplate, claimStrategy,
+                nodeInfoProvider, com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE);
+    }
+
+    /** As above, with the consumer's {@code PartitionHoldFilter} installed on a THROTTLED promoter. */
+    static BacklogPromoter backlogPromoter(TaskmeshProperties properties, TmTaskRepository taskRepository,
+                                            TmInFlightRepository inFlightRepository, TransactionTemplate transactionTemplate,
+                                            ClaimStrategy claimStrategy, NodeInfoProvider nodeInfoProvider,
+                                            com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter) {
+        BacklogPromoter promoter = backlogPromoterUnfiltered(properties, taskRepository, inFlightRepository,
+                transactionTemplate, claimStrategy, nodeInfoProvider);
+        if (promoter instanceof JpaBacklogPromoter throttled) {
+            throttled.setPartitionHoldFilter(holdFilter);
+        }
+        return promoter;
+    }
+
+    private static BacklogPromoter backlogPromoterUnfiltered(TaskmeshProperties properties, TmTaskRepository taskRepository,
                                             TmInFlightRepository inFlightRepository, TransactionTemplate transactionTemplate,
                                             ClaimStrategy claimStrategy, NodeInfoProvider nodeInfoProvider) {
         return switch (properties.getBacklogPromotion()) {

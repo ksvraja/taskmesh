@@ -7,6 +7,7 @@ import com.palmyralabs.taskmesh.max.repository.TmInFlightRepository;
 import com.palmyralabs.taskmesh.max.repository.TmTaskRepository;
 
 import com.palmyralabs.taskmesh.api.BacklogPromoter;
+import com.palmyralabs.taskmesh.api.PartitionHoldFilter;
 import com.palmyralabs.taskmesh.api.TaskRef;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -126,6 +127,8 @@ public class JpaBacklogPromoter implements BacklogPromoter {
      */
     private final InFlightWindow window;
     private final AtomicBoolean undersizedBatchWarned = new AtomicBoolean();
+    /** Partitions whose backlog is held back (e.g. a paused Division). NONE unless the consumer supplies one. */
+    private volatile PartitionHoldFilter holdFilter = PartitionHoldFilter.NONE;
 
     /**
      * @throws IllegalArgumentException if the watermarks are not a usable window —
@@ -168,6 +171,11 @@ public class JpaBacklogPromoter implements BacklogPromoter {
         this.window = adaptiveWindow
                 ? new InFlightWindow(lowWatermark, highWatermark, promotionIntervalSeconds, regularQueueCapacity, nodeId)
                 : null;
+    }
+
+    /** Installs the consumer's {@link PartitionHoldFilter}; null restores {@link PartitionHoldFilter#NONE}. */
+    public void setPartitionHoldFilter(PartitionHoldFilter holdFilter) {
+        this.holdFilter = holdFilter == null ? PartitionHoldFilter.NONE : holdFilter;
     }
 
     @Override
@@ -218,8 +226,19 @@ public class JpaBacklogPromoter implements BacklogPromoter {
                     (int) Math.ceil((double) (highWatermark - lowWatermark) / Math.max(1, limit)),
                     highWatermark - lowWatermark);
         }
+        // Asked here, before promoteBatch opens its transaction: a filter that reads the database
+        // must not need a second pooled connection while this thread holds one. A failure
+        // promotes nothing this cycle rather than everything — a held partition stays held.
+        Set<String> excluded;
         try {
-            return promoteBatch(taskType, now, limit);
+            PartitionHoldFilter filter = holdFilter;
+            excluded = filter.hasExclusions(taskType) ? filter.excludedPartitionKeys(taskType) : Set.of();
+        } catch (RuntimeException e) {
+            log.warn("PartitionHoldFilter failed for {}; skipping this promotion cycle", taskType, e);
+            return 0;
+        }
+        try {
+            return promoteBatch(taskType, now, limit, excluded == null ? Set.of() : excluded);
         } catch (DataIntegrityViolationException lostRace) {
             // Every node promotes on its own timer, unsynchronised, and they all scan the same
             // oldest-unpromoted rows. The per-row findById guard cannot see a peer's uncommitted
@@ -236,7 +255,7 @@ public class JpaBacklogPromoter implements BacklogPromoter {
         }
     }
 
-    private int promoteBatch(String taskType, Instant rawNow, int limit) {
+    private int promoteBatch(String taskType, Instant rawNow, int limit, Set<String> excluded) {
         // Truncated to microseconds because promoted_at doubles as this call's marker for
         // findPromotedAt, and the column is TIMESTAMP(6): an Instant's nanoseconds are discarded on
         // write, so the value read back would never equal the full-precision value passed in, and
@@ -265,7 +284,10 @@ public class JpaBacklogPromoter implements BacklogPromoter {
             if (batch <= 0) {
                 return 0;
             }
-            List<TmTaskEntity> candidates = taskRepository.findUnpromoted(taskType, PageRequest.of(0, batch));
+            // No partition criterion at all unless something is actually held.
+            List<TmTaskEntity> candidates = excluded.isEmpty()
+                    ? taskRepository.findUnpromoted(taskType, PageRequest.of(0, batch))
+                    : taskRepository.findUnpromotedExcluding(taskType, excluded, PageRequest.of(0, batch));
             if (candidates.isEmpty()) {
                 return 0;
             }

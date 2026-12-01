@@ -98,10 +98,24 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
     private final Duration affinityWindow;
     private final Duration claimTimeout;
     private final Duration reservationWindow;
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(PartitionedTaskLedger.class);
+
+    /** Held partitions (e.g. paused Divisions): their retries are deferred at claim time. */
+    private volatile com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter =
+            com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE;
+
+    /** Installs the consumer's hold filter; null restores {@code NONE}. */
+    public void setPartitionHoldFilter(com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter) {
+        this.holdFilter = holdFilter == null ? com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE : holdFilter;
+    }
 
     @Override
     public ClaimOutcome claim(TaskRef taskRef) {
         Instant now = Instant.now();
+        if (isHeld(taskRef) && deferHeldRetry(taskRef, now)) {
+            // Not ours to run while the partition is held: LOST is the engine's silent "skip".
+            return ClaimOutcome.LOST;
+        }
         int rows = inFlightRepository.claim(taskRef.taskType(), taskRef.taskId(), nodeInfoProvider.nodeId(), now,
                 now.minus(reclaimWindow), now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout),
                 now.plus(leaseDuration));
@@ -109,6 +123,41 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
             return ClaimOutcome.LOST;
         }
         return admitOrTerminate(taskRef);
+    }
+
+    private boolean isHeld(TaskRef taskRef) {
+        try {
+            com.palmyralabs.taskmesh.api.PartitionHoldFilter filter = holdFilter;
+            return filter.hasExclusions(taskRef.taskType())
+                    && filter.excludedPartitionKeys(taskRef.taskType()).contains(taskRef.partitionKey());
+        } catch (RuntimeException e) {
+            // A failing filter must not stop first executions; a retry then simply runs.
+            log.warn("PartitionHoldFilter failed for {}; treating it as not held", taskRef, e);
+            return false;
+        }
+    }
+
+    /**
+     * A retry of a held partition is not run: its {@code next_retry_at} is pushed out by
+     * the same backoff interval {@link #retryRelease} gave it ({@code retry_count + 1}), and
+     * nothing else changes — no counter (no claim happened), no other table. Only a row that
+     * is waiting to retry ({@code RELEASED}) and that this node may claim right now is
+     * deferred, fenced on its current {@code retry_count} so a concurrent claim elsewhere
+     * wins cleanly. Anything else — a first execution, a yielded task — returns false and
+     * goes on to the ordinary claim.
+     */
+    private boolean deferHeldRetry(TaskRef taskRef, Instant now) {
+        TmInFlightEntity hot = inFlightRepository.findById(new TaskId(taskRef.taskType(), taskRef.taskId())).orElse(null);
+        if (hot == null || hot.getStatus() != TaskStatus.RELEASED) {
+            return false;
+        }
+        Instant next = retryPolicy.nextRetryAt(hot.getRetryCount() + 1);
+        int deferred = inFlightRepository.deferRetry(taskRef.taskType(), taskRef.taskId(), nodeInfoProvider.nodeId(),
+                hot.getRetryCount(), next, now, now.minus(affinityWindow));
+        if (deferred == 1) {
+            log.debug("Retry of {} deferred to {}: partition {} is held", taskRef, next, taskRef.partitionKey());
+        }
+        return deferred == 1;
     }
 
     /**

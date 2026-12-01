@@ -41,6 +41,24 @@ import java.util.List;
 public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, TaskId> {
 
     /**
+     * Defers a retry of a held partition: only {@code next_retry_at} (and {@code updated_at})
+     * move. Eligible exactly when {@link #claim} would take a {@code RELEASED} row for this
+     * node, and only while {@code retry_count} is still the value the caller read — so a
+     * concurrent claim on another node wins and this changes nothing.
+     */
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("UPDATE TmInFlightEntity f SET f.nextRetryAt = :nextRetryAt, f.updatedAt = :now "
+            + "WHERE f.taskType = :taskType AND f.taskId = :taskId "
+            + "AND f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.RELEASED "
+            + "AND f.retryCount = :retryCount "
+            + "AND ((f.nodeId = :nodeId AND f.updatedAt >= :affinityCutoff) "
+            + "     OR f.updatedAt IS NULL OR f.updatedAt < :affinityCutoff)")
+    int deferRetry(@Param("taskType") String taskType, @Param("taskId") String taskId,
+                   @Param("nodeId") String nodeId, @Param("retryCount") int retryCount,
+                   @Param("nextRetryAt") java.time.Instant nextRetryAt, @Param("now") java.time.Instant now,
+                   @Param("affinityCutoff") java.time.Instant affinityCutoff);
+
+    /**
      * Atomic claim. Eligibility (the {@code WHERE ... AND (...)} block) mirrors
      * {@link #findClaimable} exactly. {@code reclaimCutoff} appears only in the
      * {@code claimed_at} refresh {@code CASE} (write-minimization), never in

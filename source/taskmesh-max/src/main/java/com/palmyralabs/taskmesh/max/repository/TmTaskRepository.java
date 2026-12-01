@@ -90,6 +90,18 @@ public interface TmTaskRepository extends JpaRepository<TmTaskEntity, Partitione
     List<TmTaskEntity> findUnpromoted(@Param("taskType") String taskType, Pageable pageable);
 
     /**
+     * {@link #findUnpromoted} without the partitions a {@code PartitionHoldFilter} holds back. Only
+     * used when the excluded set is non-empty; on a LIST-partitioned {@code tm_task} the planner
+     * prunes the excluded partitions instead of walking their backlog.
+     */
+    @Query("SELECT t FROM TmTaskEntity t WHERE t.taskType = :taskType AND t.status = "
+            + "com.palmyralabs.taskmesh.max.entity.TaskStatus.QUEUED AND t.promotedAt IS NULL "
+            + "AND t.partitionKey NOT IN :excluded ORDER BY t.createdAt ASC")
+    List<TmTaskEntity> findUnpromotedExcluding(@Param("taskType") String taskType,
+                                               @Param("excluded") java.util.Collection<String> excluded,
+                                               Pageable pageable);
+
+    /**
      * Claims a slice of the backlog for one promoter, and returns how many rows it won.
      *
      * <p>{@code AND t.promotedAt IS NULL} is what makes this a claim rather than a blind write, and

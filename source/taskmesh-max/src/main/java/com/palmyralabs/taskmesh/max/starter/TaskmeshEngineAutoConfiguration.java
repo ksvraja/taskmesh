@@ -132,9 +132,13 @@ public class TaskmeshEngineAutoConfiguration {
     @ConditionalOnMissingBean(ClaimStrategy.class)
     public ClaimStrategy claimStrategy(TaskmeshProperties properties, TmTaskRepository taskRepository,
             TmInFlightRepository inFlightRepository, @Qualifier("taskmeshTransactionTemplate") TransactionTemplate transactionTemplate,
-            NodeInfoProvider nodeInfoProvider, RetryPolicy retryPolicy) {
+            NodeInfoProvider nodeInfoProvider, RetryPolicy retryPolicy,
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionHoldFilter> holdFilter) {
+        // Optional: a consumer that holds partitions (e.g. paused Divisions) supplies a
+        // PartitionHoldFilter bean; the ledger then defers those partitions' retries at claim time.
         return ProfileFactories.claimStrategy(properties, taskRepository, inFlightRepository,
-                transactionTemplate, nodeInfoProvider, retryPolicy);
+                transactionTemplate, nodeInfoProvider, retryPolicy,
+                holdFilter.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE));
     }
 
     /**
@@ -164,9 +168,13 @@ public class TaskmeshEngineAutoConfiguration {
     public BacklogPromoter backlogPromoter(TaskmeshProperties properties, TmTaskRepository taskRepository,
             TmInFlightRepository inFlightRepository, @Qualifier("claimStrategy") ClaimStrategy claimStrategy,
             NodeInfoProvider nodeInfoProvider,
-            @Qualifier("taskmeshTransactionTemplate") TransactionTemplate transactionTemplate) {
+            @Qualifier("taskmeshTransactionTemplate") TransactionTemplate transactionTemplate,
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionHoldFilter> holdFilter) {
+        // Optional: a consumer that holds partitions back (e.g. paused Divisions) supplies a
+        // PartitionHoldFilter bean; without one, everything is promoted as before.
         return ProfileFactories.backlogPromoter(properties, taskRepository, inFlightRepository,
-                transactionTemplate, claimStrategy, nodeInfoProvider);
+                transactionTemplate, claimStrategy, nodeInfoProvider,
+                holdFilter.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE));
     }
 
     @Bean
