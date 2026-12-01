@@ -26,6 +26,26 @@ public interface PartitionWeights {
      * At most this many tasks of the partition per poll, for a partition the
      * consumer has not measured yet (a cautious start). Default: no limit.
      */
+    /**
+     * The partitions that currently carry a weight for this task type, with their weights
+     * (2026-12-01). The promoter queries these by weight bucket, and finds every other
+     * partition — a new one — with a single {@code NOT IN} this set. Empty means nothing is
+     * weighted yet: the promoter then takes the cold-start path.
+     */
+    default java.util.Map<String, Double> weighted(String taskType) {
+        return java.util.Map.of();
+    }
+
+    /**
+     * The most tasks of this partition one node may have running at once (2026-12-01).
+     * The poller hands out no more than the room left, and a claim beyond it is skipped
+     * (the row stays queued for a later poll) — so a slow partition cannot occupy the
+     * pool with work already in flight. {@link Integer#MAX_VALUE} means no cap.
+     */
+    default int maxRunning(String taskType, String partitionKey) {
+        return Integer.MAX_VALUE;
+    }
+
     default int probeLimit(String taskType, String partitionKey) {
         return Integer.MAX_VALUE;
     }

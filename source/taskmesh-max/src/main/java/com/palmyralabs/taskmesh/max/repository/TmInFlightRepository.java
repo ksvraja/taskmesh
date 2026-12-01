@@ -109,8 +109,11 @@ public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, Ta
      * the {@code next_retry_at} backoff gate. Projects {@code partitionKey}
      * onto the returned {@link TaskRef}.
      */
-    @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
-            + "WHERE f.nextRetryAt <= :now AND ("
+    /**
+     * Claimable-row eligibility, shared by {@link #findClaimable} and
+     * {@link #findClaimableExcluding} so the two can never drift apart.
+     */
+    String CLAIMABLE_WHERE = "WHERE f.nextRetryAt <= :now AND ("
             + "     f.status IS NULL "
             + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.QUEUED    AND f.nodeId = :nodeId) "
             + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.QUEUED    AND (f.nodeId IS NULL OR f.updatedAt < :reservationCutoff)) "
@@ -119,12 +122,33 @@ public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, Ta
             + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED   AND f.nodeId = :nodeId) "
             + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.RELEASED  AND f.nodeId = :nodeId AND f.updatedAt >= :affinityCutoff) "
             + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.RELEASED  AND (f.updatedAt IS NULL OR f.updatedAt < :affinityCutoff)) "
-            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED   AND f.updatedAt < :claimTimeoutCutoff)"
-            + ") ORDER BY f.nextRetryAt ASC")
+            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED   AND f.updatedAt < :claimTimeoutCutoff)" + ")";
+
+    @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
+            + CLAIMABLE_WHERE + " ORDER BY f.nextRetryAt ASC")
     List<TaskRef> findClaimable(@Param("nodeId") String nodeId,
                                  @Param("now") Instant now, @Param("reservationCutoff") Instant reservationCutoff,
                                  @Param("affinityCutoff") Instant affinityCutoff,
                                  @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff, Pageable pageable);
+
+    /**
+     * {@link #findClaimable} without one task type's partitions that are at their running cap
+     * (2026-12-01), so a poll page is not spent on rows that could not run.
+     */
+    @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
+            + CLAIMABLE_WHERE + " AND NOT (f.taskType = :cappedType AND f.partitionKey IN :capped)"
+            + " ORDER BY f.nextRetryAt ASC")
+    List<TaskRef> findClaimableExcluding(@Param("nodeId") String nodeId,
+                                 @Param("now") Instant now, @Param("reservationCutoff") Instant reservationCutoff,
+                                 @Param("affinityCutoff") Instant affinityCutoff,
+                                 @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff,
+                                 @Param("cappedType") String cappedType,
+                                 @Param("capped") java.util.Collection<String> capped, Pageable pageable);
+
+    /** This node's running (CLAIMED) tasks (2026-12-01) — at most its pool size. */
+    @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
+            + "WHERE f.nodeId = :nodeId AND f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED")
+    List<TaskRef> findRunning(@Param("nodeId") String nodeId);
 
     /** Retryable release — keeps the row (RELEASED, node_id retained) for the affinity window. */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
@@ -265,21 +289,4 @@ public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, Ta
                          @Param("affinityCutoff") Instant affinityCutoff,
                          @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff);
 
-    /** {@link #countClaimable} for one task type, per partition (2026-12-01: per-partition window shares). */
-    @Query("SELECT f.partitionKey, COUNT(f) FROM TmInFlightEntity f "
-            + "WHERE f.taskType = :taskType AND f.nextRetryAt <= :now AND ("
-            + "     f.status IS NULL "
-            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.QUEUED    AND f.nodeId = :nodeId) "
-            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.QUEUED    AND (f.nodeId IS NULL OR f.updatedAt < :reservationCutoff)) "
-            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.YIELDED   AND f.nodeId = :nodeId) "
-            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.YIELDED   AND (f.nodeId IS NULL OR f.updatedAt < :reservationCutoff)) "
-            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED   AND f.nodeId = :nodeId) "
-            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.RELEASED  AND f.nodeId = :nodeId AND f.updatedAt >= :affinityCutoff) "
-            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.RELEASED  AND (f.updatedAt IS NULL OR f.updatedAt < :affinityCutoff)) "
-            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED   AND f.updatedAt < :claimTimeoutCutoff)"
-            + ") GROUP BY f.partitionKey")
-    java.util.List<Object[]> countClaimableByPartition(@Param("taskType") String taskType, @Param("nodeId") String nodeId, @Param("now") Instant now,
-                         @Param("reservationCutoff") Instant reservationCutoff,
-                         @Param("affinityCutoff") Instant affinityCutoff,
-                         @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff);
 }

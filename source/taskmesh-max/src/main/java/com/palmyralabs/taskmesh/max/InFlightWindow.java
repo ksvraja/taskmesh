@@ -59,7 +59,7 @@ final class InFlightWindow {
     /** high = HIGH_FACTOR * low: with low at 10 s of work, high is 40 s (2026-12-01). */
     static final double HIGH_FACTOR = 4.0;
     /** Absolute minimum low mark, rows. */
-    static final int MIN_LOW_ROWS = 1024;
+    static final int MIN_LOW_ROWS = 64;
     /** Hard safety cap on high, rows: the window is sized automatically, never configured. */
     static final int MAX_HIGH_ROWS = 100_000;
 

@@ -126,13 +126,70 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
             // Not ours to run while the partition is held: LOST is the engine's silent "skip".
             return ClaimOutcome.LOST;
         }
+        if (atRunningCap(taskRef)) {
+            // The partition already has its share of this node's workers running: skip, and the
+            // row stays queued for a later poll (2026-12-01).
+            return ClaimOutcome.LOST;
+        }
         int rows = inFlightRepository.claim(taskRef.taskType(), taskRef.taskId(), nodeInfoProvider.nodeId(), now,
                 now.minus(reclaimWindow), now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout),
                 now.plus(leaseDuration));
         if (rows != 1) {
             return ClaimOutcome.LOST;
         }
-        return admitOrTerminate(taskRef);
+        ClaimOutcome outcome = admitOrTerminate(taskRef);
+        if (outcome == ClaimOutcome.WON) {
+            running.add(taskRef);
+        }
+        return outcome;
+    }
+
+    /**
+     * The tasks this process is running (2026-12-01): added on claim, removed on release, and
+     * pruned on every poll of anything no longer CLAIMED by this node in {@code tm_in_flight}.
+     * Held by identity, because the poll page also returns this node's own running rows, which
+     * must not use up their partition's room.
+     */
+    private final java.util.Set<TaskRef> running = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    private static String runningKey(String taskType, String partitionKey) {
+        return taskType + '\u0000' + partitionKey;
+    }
+
+    private int runningCount(String taskType, String partitionKey) {
+        int n = 0;
+        for (TaskRef r : running) {
+            if (r.taskType().equals(taskType) && java.util.Objects.equals(r.partitionKey(), partitionKey)) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private boolean atRunningCap(TaskRef taskRef) {
+        com.palmyralabs.taskmesh.api.PartitionWeights weights = partitionWeights;
+        if (weights == com.palmyralabs.taskmesh.api.PartitionWeights.NONE) {
+            return false;
+        }
+        int cap = weights.maxRunning(taskRef.taskType(), taskRef.partitionKey());
+        return cap != Integer.MAX_VALUE && runningCount(taskRef.taskType(), taskRef.partitionKey()) >= cap;
+    }
+
+    /**
+     * Drops entries that are no longer CLAIMED by this node (a lost lease, a missed release),
+     * and never adds any: a CLAIMED row under this node id that this process did not claim
+     * belongs to a previous process of the same node (restart after a crash). Counting it would
+     * cap its partition with work nobody runs — and since a capped partition is left out of the
+     * page, those rows would never be reclaimed: a deadlock (seen 2026-12-01, kill -9 scenario).
+     */
+    private java.util.Map<String, Integer> refreshRunning() {
+        java.util.Set<TaskRef> fresh = new java.util.HashSet<>(inFlightRepository.findRunning(nodeInfoProvider.nodeId()));
+        running.retainAll(fresh);
+        java.util.Map<String, Integer> counts = new java.util.HashMap<>();
+        for (TaskRef r : running) {
+            counts.merge(runningKey(r.taskType(), r.partitionKey()), 1, Integer::sum);
+        }
+        return counts;
     }
 
     private boolean isHeld(TaskRef taskRef) {
@@ -227,6 +284,7 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
 
     @Override
     public ReleaseOutcome release(TaskRef taskRef, ReleaseRequest request) {
+        running.remove(taskRef);
         return switch (request.disposition()) {
             case COMPLETED -> terminalRelease(taskRef, TaskStatus.COMPLETED, request);
             case FAILED_TERMINAL -> terminalRelease(taskRef, TaskStatus.FAILED, request);
@@ -317,10 +375,51 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
 
     @Override
     public List<TaskRef> pullPending(Instant now, int limit) {
-        List<TaskRef> rows = inFlightRepository.findClaimable(nodeInfoProvider.nodeId(), now,
-                now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout), PageRequest.of(0, limit));
         com.palmyralabs.taskmesh.api.PartitionWeights weights = partitionWeights;
-        if (weights == com.palmyralabs.taskmesh.api.PartitionWeights.NONE || rows.size() <= 1) {
+        if (weights == com.palmyralabs.taskmesh.api.PartitionWeights.NONE) {
+            return inFlightRepository.findClaimable(nodeInfoProvider.nodeId(), now, now.minus(reservationWindow),
+                    now.minus(affinityWindow), now.minus(claimTimeout), PageRequest.of(0, limit));
+        }
+        // Running caps (2026-12-01): a partition at its cap is left out of the page; the others get
+        // at most the room they have left. Caps of one task type are excluded in the query (the only
+        // weighted type in practice); any others are only trimmed below.
+        java.util.Map<String, Integer> runningNow = refreshRunning();
+        java.util.Map<String, java.util.Set<String>> cappedByType = new java.util.HashMap<>();
+        runningNow.forEach((key, n) -> {
+            int sep = key.indexOf('\u0000');
+            String type = key.substring(0, sep);
+            String partition = key.substring(sep + 1);
+            int cap = weights.maxRunning(type, partition);
+            if (cap != Integer.MAX_VALUE && n >= cap) {
+                cappedByType.computeIfAbsent(type, t -> new java.util.HashSet<>()).add(partition);
+            }
+        });
+        List<TaskRef> page;
+        if (cappedByType.size() == 1) {
+            java.util.Map.Entry<String, java.util.Set<String>> capped = cappedByType.entrySet().iterator().next();
+            page = inFlightRepository.findClaimableExcluding(nodeInfoProvider.nodeId(), now, now.minus(reservationWindow),
+                    now.minus(affinityWindow), now.minus(claimTimeout), capped.getKey(), capped.getValue(),
+                    PageRequest.of(0, limit));
+        } else {
+            page = inFlightRepository.findClaimable(nodeInfoProvider.nodeId(), now, now.minus(reservationWindow),
+                    now.minus(affinityWindow), now.minus(claimTimeout), PageRequest.of(0, limit));
+        }
+        java.util.Map<String, Integer> handed = new java.util.HashMap<>();
+        List<TaskRef> rows = new java.util.ArrayList<>(page.size());
+        for (TaskRef r : page) {
+            int cap = weights.maxRunning(r.taskType(), r.partitionKey());
+            if (cap == Integer.MAX_VALUE || running.contains(r)) {
+                rows.add(r);   // uncapped, or already running here (the engine skips it): uses no room
+                continue;
+            }
+            String key = runningKey(r.taskType(), r.partitionKey());
+            int given = handed.getOrDefault(key, 0);
+            if (runningNow.getOrDefault(key, 0) + given < cap) {
+                rows.add(r);
+                handed.put(key, given + 1);
+            }
+        }
+        if (rows.size() <= 1) {
             return rows;
         }
         // Same rows, reordered (and probe-capped) by partition weight: the engine pushes them into its
@@ -341,16 +440,6 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
     public long countClaimable(Instant now) {
         return inFlightRepository.countClaimable(nodeInfoProvider.nodeId(), now,
                 now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout));
-    }
-
-    /** {@link #countClaimable} for one task type, per partition key. */
-    public java.util.Map<String, Long> countClaimableByPartition(String taskType, Instant now) {
-        java.util.Map<String, Long> out = new java.util.HashMap<>();
-        for (Object[] row : inFlightRepository.countClaimableByPartition(taskType, nodeInfoProvider.nodeId(), now,
-                now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout))) {
-            out.put((String) row[0], ((Number) row[1]).longValue());
-        }
-        return out;
     }
 
     @Override

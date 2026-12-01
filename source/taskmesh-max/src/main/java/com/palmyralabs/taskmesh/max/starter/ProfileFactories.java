@@ -127,13 +127,11 @@ final class ProfileFactories {
                                             TmInFlightRepository inFlightRepository, TransactionTemplate transactionTemplate,
                                             ClaimStrategy claimStrategy, NodeInfoProvider nodeInfoProvider,
                                             com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter,
-                                            com.palmyralabs.taskmesh.api.PartitionWeights weights,
-                                            double maxPartitionShare) {
+                                            com.palmyralabs.taskmesh.api.PartitionWeights weights) {
         BacklogPromoter promoter = backlogPromoter(properties, taskRepository, inFlightRepository, transactionTemplate,
                 claimStrategy, nodeInfoProvider, holdFilter);
         if (promoter instanceof JpaBacklogPromoter throttled) {
             throttled.setPartitionWeights(weights);
-            throttled.setMaxPartitionShare(maxPartitionShare);
         }
         return promoter;
     }

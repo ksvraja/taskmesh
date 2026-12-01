@@ -134,15 +134,14 @@ public class JpaBacklogPromoter implements BacklogPromoter {
     /** Partition weights: with any supplied, each partition gets a weighted share of the window (2026-12-01). */
     private volatile com.palmyralabs.taskmesh.api.PartitionWeights partitionWeights =
             com.palmyralabs.taskmesh.api.PartitionWeights.NONE;
-    /** No partition may hold more than this fraction of the window, leaving room for one that appears. */
-    private volatile double maxPartitionShare = 0.8;
-    /** Regular queue slots and the promotion interval: they size the per-partition floor. */
-    private final int regularQueueCapacity;
-    private final long promotionIntervalSeconds;
-    /** Upper bound on the rows one tm_task select fetches. */
-    static final int MAX_BATCH = 4096;
-    /** Hard cap on tm_task selects in one promotion cycle (2026-12-01). */
+    /** Hard cap on tm_task selects in one promotion cycle, the discovery query aside (2026-12-01). */
     static final int MAX_TASK_QUERIES = 8;
+    /** Cold start (nothing weighted yet): the first, oldest-first query takes this fraction of the fill. */
+    static final double COLD_FIRST_FRACTION = 0.8;
+    /** With weights: the weight buckets share this fraction of the fill; the rest discovers new partitions. */
+    static final double WEIGHTED_FRACTION = 0.98;
+    /** Lower bounds of the four weight buckets, highest first. */
+    static final double[] BUCKET_FLOORS = { 0.75, 0.5, 0.25, 0.0 };
     /** Rows stamped and inserted per committed transaction: a cycle's selection is written in these chunks. */
     static final int COMMIT_CHUNK = 512;
 
@@ -184,8 +183,6 @@ public class JpaBacklogPromoter implements BacklogPromoter {
         this.nodeId = nodeId;
         this.lowWatermark = lowWatermark;
         this.highWatermark = highWatermark;
-        this.regularQueueCapacity = Math.max(1, regularQueueCapacity);
-        this.promotionIntervalSeconds = Math.max(1, promotionIntervalSeconds);
         this.window = adaptiveWindow
                 ? new InFlightWindow(promotionIntervalSeconds, regularQueueCapacity, nodeId)
                 : null;
@@ -195,11 +192,6 @@ public class JpaBacklogPromoter implements BacklogPromoter {
     public void setPartitionWeights(com.palmyralabs.taskmesh.api.PartitionWeights partitionWeights) {
         this.partitionWeights = partitionWeights == null ? com.palmyralabs.taskmesh.api.PartitionWeights.NONE
                 : partitionWeights;
-    }
-
-    /** The most of the window one partition may hold, in (0, 1]. Default 0.8. */
-    public void setMaxPartitionShare(double maxPartitionShare) {
-        this.maxPartitionShare = maxPartitionShare > 0 && maxPartitionShare <= 1 ? maxPartitionShare : 0.8;
     }
 
     /** Installs the consumer's {@link PartitionHoldFilter}; null restores {@link PartitionHoldFilter#NONE}. */
@@ -279,68 +271,89 @@ public class JpaBacklogPromoter implements BacklogPromoter {
                 : taskRepository.findUnpromotedExcluding(taskType, excluded, PageRequest.of(0, n));
     }
 
-    /**
-     * Weighted shares of the window (2026-12-01). Each partition already in flight may hold up to
-     * {@code high x min(maxShare, its weight / sum of weights)} rows, never less than a floor
-     * derived from the queue ({@code regular queue / active partitions x promotion interval},
-     * capped at {@code high / active}); a partition not in flight yet starts with that floor.
-     * Candidates are taken oldest first into each partition's remaining room; partitions whose
-     * room is used up are excluded from the next round (pruned partitions, not a new query shape).
-     * A final round fills any space left ignoring shares — a slot never stays empty while there
-     * is backlog — and held partitions stay excluded throughout.
-     */
-    List<TmTaskEntity> selectByShare(String taskType, Set<String> held, int batch, int high, Instant now,
-            com.palmyralabs.taskmesh.api.PartitionWeights weights, int[] budget) {
-        Map<String, Long> inFlight = taskLedger.countClaimableByPartition(taskType, now);
-        int active = Math.max(1, inFlight.size());
-        double sumWeights = inFlight.keySet().stream().mapToDouble(k -> weights.weight(taskType, k)).sum();
-        long floorRows = Math.max(1, Math.min(high / active,
-                (long) Math.ceil((double) regularQueueCapacity / active * promotionIntervalSeconds)));
-        Map<String, Long> room = new HashMap<>();
-        inFlight.forEach((key, count) -> {
-            double share = sumWeights > 0 ? weights.weight(taskType, key) / sumWeights : 1.0;
-            long cap = Math.max(floorRows, Math.round(high * Math.min(maxPartitionShare, share)));
-            room.put(key, cap - count);
-        });
+    private List<TmTaskEntity> fetchUnpromotedIn(String taskType, java.util.Collection<String> partitions, int n) {
+        return taskRepository.findUnpromotedIn(taskType, partitions, PageRequest.of(0, n));
+    }
 
-        List<TmTaskEntity> chosen = new ArrayList<>(batch);
-        Set<String> chosenIds = new HashSet<>();
-        // Share rounds keep one select of the budget back for the final fill.
-        while (chosen.size() < batch && budget[0] > 1) {
+    /**
+     * One selection of up to {@code need} rows (2026-12-01). Every query is oldest-first and skips
+     * held partitions; each one draws on {@code budget} except the discovery query.
+     * <ul>
+     * <li>No weights supplied: one query, oldest first.</li>
+     * <li>Weights supplied, nothing weighted yet (cold start): one query for 80% of the need, then
+     *     — the discovery query — the rest from partitions that first query did not return.</li>
+     * <li>Weights supplied: the weighted partitions are split into four buckets by weight
+     *     ({@link #BUCKET_FLOORS}), and each bucket gets one {@code IN (bucket)} query for its part
+     *     of 98% of the need, by summed weight. Then the discovery query, {@code NOT IN} every
+     *     weighted partition, takes the remaining 2% — the only way a new partition enters, and on
+     *     a LIST-partitioned tm_task the planner prunes every listed partition, so it costs almost
+     *     nothing when there is nothing new.</li>
+     * </ul>
+     * Room a query leaves unused stays empty until the next promotion.
+     *
+     * @param discover whether the discovery query may run (once per cycle)
+     */
+    List<TmTaskEntity> selectCandidates(String taskType, Set<String> held, int need,
+            com.palmyralabs.taskmesh.api.PartitionWeights weights, int[] budget, boolean discover) {
+        if (need <= 0 || budget[0] <= 0) {
+            return List.of();
+        }
+        if (weights == com.palmyralabs.taskmesh.api.PartitionWeights.NONE) {
+            budget[0]--;
+            return fetchUnpromoted(taskType, held, need);
+        }
+        Map<String, Double> known = new HashMap<>(weights.weighted(taskType));
+        known.keySet().removeAll(held);
+        List<TmTaskEntity> out = new ArrayList<>();
+        if (known.isEmpty()) {
+            int first = discover ? (int) Math.ceil(need * COLD_FIRST_FRACTION) : need;
+            budget[0]--;
+            out.addAll(fetchUnpromoted(taskType, held, first));
+            // Only when the first query came back full: a short answer means no backlog is left
+            // anywhere, so the discovery query would find nothing.
+            if (discover && out.size() == first && out.size() < need) {
+                Set<String> exclude = new HashSet<>(held);
+                out.forEach(t -> exclude.add(t.getPartitionKey()));
+                out.addAll(fetchUnpromoted(taskType, exclude, need - out.size()));
+            }
+            return out;
+        }
+        double sum = 0;
+        List<List<String>> buckets = new ArrayList<>();
+        double[] bucketWeight = new double[BUCKET_FLOORS.length];
+        for (int i = 0; i < BUCKET_FLOORS.length; i++) {
+            buckets.add(new ArrayList<>());
+        }
+        for (Map.Entry<String, Double> e : known.entrySet()) {
+            double w = Math.max(0.01, e.getValue());
+            int i = 0;
+            while (i < BUCKET_FLOORS.length - 1 && w < BUCKET_FLOORS[i]) {
+                i++;
+            }
+            buckets.get(i).add(e.getKey());
+            bucketWeight[i] += w;
+            sum += w;
+        }
+        int weightedRows = discover ? (int) Math.floor(need * WEIGHTED_FRACTION) : need;
+        int allotted = 0;
+        for (int i = 0; i < buckets.size() && budget[0] > 0; i++) {
+            if (buckets.get(i).isEmpty()) {
+                continue;
+            }
+            int limit = (int) Math.round(weightedRows * bucketWeight[i] / sum);
+            if (limit <= 0) {
+                continue;
+            }
+            budget[0]--;
+            out.addAll(fetchUnpromotedIn(taskType, buckets.get(i), limit));
+            allotted += limit;
+        }
+        if (discover && need > allotted) {
             Set<String> exclude = new HashSet<>(held);
-            room.forEach((key, left) -> {
-                if (left <= 0) {
-                    exclude.add(key);
-                }
-            });
-            int added = 0;
-            budget[0]--;
-            for (TmTaskEntity t : fetchUnpromoted(taskType, exclude, batch - chosen.size())) {
-                long left = room.computeIfAbsent(t.getPartitionKey(), k -> floorRows);
-                if (left <= 0 || chosenIds.contains(t.getTaskId())) {
-                    continue;
-                }
-                room.put(t.getPartitionKey(), left - 1);
-                chosen.add(t);
-                chosenIds.add(t.getTaskId());
-                added++;
-            }
-            if (added == 0) {
-                break;
-            }
+            exclude.addAll(known.keySet());
+            out.addAll(fetchUnpromoted(taskType, exclude, need - allotted));
         }
-        if (chosen.size() < batch && budget[0] > 0) {
-            budget[0]--;
-            for (TmTaskEntity t : fetchUnpromoted(taskType, held, batch)) {
-                if (chosen.size() >= batch) {
-                    break;
-                }
-                if (chosenIds.add(t.getTaskId())) {
-                    chosen.add(t);
-                }
-            }
-        }
-        return chosen;
+        return out;
     }
 
     private int promoteBatch(String taskType, Instant rawNow, int limit, Set<String> excluded) {
@@ -370,8 +383,7 @@ public class JpaBacklogPromoter implements BacklogPromoter {
                 return null;   // still inside the window — nothing to do this cycle
             }
             // The fill: back up to high, and never more than the engine's limit (the BacklogPromoter
-            // contract; the max tier passes no limit for THROTTLED promotion). The selects below
-            // fetch it in pieces of at most MAX_BATCH rows.
+            // contract; the max tier passes no limit for THROTTLED promotion).
             int fill = (int) Math.min(limit, high - claimable);
             return fill <= 0 ? null : new int[] { fill, high };
         });
@@ -381,21 +393,23 @@ public class JpaBacklogPromoter implements BacklogPromoter {
         int target = wanted[0];
         int high = wanted[1];
 
-        // Step 2: select up to MAX_BATCH rows at a time and write each selection in committed chunks
-        // of COMMIT_CHUNK rows, one transaction each. tm_task selects are budgeted per cycle:
-        // ceil(fill / MAX_BATCH) + 2, never more than MAX_TASK_QUERIES — share rounds, the final
-        // fill and re-selects all draw on it. Every node selects the same oldest rows, so a peer
-        // may stamp some first: a chunk that wins nothing drops the rest of its selection; one that
-        // wins part keeps going; either way the next select picks up the shortfall. A selection
-        // shorter than asked, with nothing lost, means the backlog is used up: the cycle ends.
-        int[] budget = { Math.min(MAX_TASK_QUERIES, (int) Math.ceil((double) target / MAX_BATCH) + 2) };
+        // Step 2: select (see selectCandidates), interleave the whole selection by weight, and write
+        // it in committed chunks of COMMIT_CHUNK rows, one transaction each. At most
+        // MAX_TASK_QUERIES tm_task selects per cycle, plus the one discovery query. Every node
+        // selects the same oldest rows, so a peer may stamp some first: a chunk that wins nothing
+        // drops the rest of its selection; one that wins part keeps going; either way the shortfall
+        // is selected again (without discovery) while the budget lasts.
+        int[] budget = { MAX_TASK_QUERIES };
         com.palmyralabs.taskmesh.api.PartitionWeights weights = partitionWeights;
         int total = 0;
         int chunkNo = 0;
+        boolean discover = true;
         while (total < target && budget[0] > 0) {
-            int need = Math.min(MAX_BATCH, target - total);
+            int need = target - total;
+            boolean withDiscovery = discover;
+            discover = false;
             List<TmTaskEntity> selected = transactionTemplate.execute(status -> selectCandidates(taskType, excluded,
-                    need, high, now, weights, budget));
+                    need, weights, budget, withDiscovery));
             if (selected == null || selected.isEmpty()) {
                 break;
             }
@@ -422,22 +436,12 @@ public class JpaBacklogPromoter implements BacklogPromoter {
                     }
                 }
             }
-            if (lost) {
-                log.debug("Promotion of {} lost rows to a peer node; {} of {} promoted so far", taskType, total, target);
-            } else if (selected.size() < need) {
-                break;   // backlog used up for now
+            if (!lost) {
+                break;   // the selection is written; any shortfall is backlog, not a peer
             }
+            log.debug("Promotion of {} lost rows to a peer node; {} of {} promoted so far", taskType, total, target);
         }
         return total;
-    }
-
-    private List<TmTaskEntity> selectCandidates(String taskType, Set<String> excluded, int need, int high, Instant now,
-            com.palmyralabs.taskmesh.api.PartitionWeights weights, int[] budget) {
-        if (weights == com.palmyralabs.taskmesh.api.PartitionWeights.NONE) {
-            budget[0]--;
-            return fetchUnpromoted(taskType, excluded, need);
-        }
-        return selectByShare(taskType, excluded, need, high, now, weights, budget);
     }
 
     /** Stamps and inserts one chunk of selected candidates; returns the hot rows created (0 if a peer had them all). */

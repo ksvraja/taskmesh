@@ -101,6 +101,14 @@ public interface TmTaskRepository extends JpaRepository<TmTaskEntity, Partitione
                                                @Param("excluded") java.util.Collection<String> excluded,
                                                Pageable pageable);
 
+    /** Oldest unpromoted rows of the given partitions only: one weight bucket (2026-12-01). */
+    @Query("SELECT t FROM TmTaskEntity t WHERE t.taskType = :taskType AND t.status = "
+            + "com.palmyralabs.taskmesh.max.entity.TaskStatus.QUEUED AND t.promotedAt IS NULL "
+            + "AND t.partitionKey IN :partitions ORDER BY t.createdAt ASC")
+    List<TmTaskEntity> findUnpromotedIn(@Param("taskType") String taskType,
+                                        @Param("partitions") java.util.Collection<String> partitions,
+                                        Pageable pageable);
+
     /**
      * Claims a slice of the backlog for one promoter, and returns how many rows it won.
      *
