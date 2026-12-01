@@ -15,13 +15,11 @@ class InFlightWindowTest {
 
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
     private static final int INTERVAL = 5;
-    private static final int FLOOR = 100;
-    private static final int CEILING = 100_000;
-    /** Small enough that the queue-derived floor never masks the configured one in these tests. */
+    /** Small: the floor is then the 1024 minimum, not 2 x queue. */
     private static final int QUEUE_CAPACITY = 20;
 
     private static InFlightWindow window() {
-        return new InFlightWindow(FLOOR, CEILING, INTERVAL, QUEUE_CAPACITY, "node-1");
+        return new InFlightWindow(INTERVAL, QUEUE_CAPACITY, "node-1");
     }
 
     /**
@@ -44,26 +42,28 @@ class InFlightWindowTest {
     // ---- the window itself -----------------------------------------------------
 
     @Test
-    void beforeTwoSamplesExistItFallsBackToTheConfiguredWatermarks() {
+    void beforeTwoSamplesExistItUsesTheFloorAndItsBand() {
         InFlightWindow window = window();
 
         window.observe(5_000, 0);
-        assertEquals(FLOOR, window.low(), "no history yet — use what was configured");
-        assertEquals(CEILING, window.high());
+        // Nothing is configured (2026-12-01): low is the floor, high is 4 x the floor.
+        assertEquals(InFlightWindow.MIN_LOW_ROWS, window.low(), "no history yet — use the floor");
+        assertEquals(4 * InFlightWindow.MIN_LOW_ROWS, window.high());
 
         window.observe(4_500, INTERVAL * SECOND);
-        assertEquals(FLOOR, window.low(), "one sample is still not two");
+        assertEquals(InFlightWindow.MIN_LOW_ROWS, window.low(), "one sample is still not two");
     }
 
     @Test
-    void aSteadyDrainProducesAWindowAroundOneAndAHalfIntervalsOfWork() {
+    void aSteadyDrainProducesAWindowOfAboutTenSecondsOfWork() {
         InFlightWindow window = window();
-        run(window, 500, 8, 20_000, 1);
+        run(window, 500, 8, 20_000, 1);   // 500 rows per 5 s interval = 100 rows/s
 
-        assertTrue(window.low() >= 700 && window.low() <= 1_600,
-                "x=500 at a widening near 1.2-2.0 puts low in the high hundreds, got " + window.low());
+        // low = rate x 10 s x X: 100 x 10 x ~1.0-2.0 (revised 2026-12-01; was ~1.5 intervals).
+        assertTrue(window.low() >= 1_000 && window.low() <= 2_500,
+                "100 rows/s for 10 s at a widening near 1.0-2.0, got " + window.low());
         double ratio = (double) window.high() / window.low();
-        assertTrue(ratio > 1.2 && ratio < 1.3, "high/low must stay at 1.5/1.2 = 1.25, got " + ratio);
+        assertEquals(4.0, ratio, 0.01, "high = 4 x low: a 10-40 s window");
     }
 
     @Test
@@ -73,25 +73,33 @@ class InFlightWindowTest {
 
     /**
      * The bug that motivated deriving {@code high} from the clamped {@code low}: clamping both
-     * against the configured floor independently collapsed them onto it, leaving no hysteresis
-     * band at all. Seen for real as "window 1500..1500" in a 50k run.
+     * against the floor independently collapsed them onto it, leaving no hysteresis band at all.
+     * Seen for real as "window 1500..1500" in a 50k run.
      */
     @Test
-    void theHysteresisBandSurvivesTheConfiguredFloor() {
-        InFlightWindow tight = new InFlightWindow(2_000, 100_000, INTERVAL, QUEUE_CAPACITY, "node-1");
-        run(tight, 10, 8, 3_000, 1);   // x=50, so the law wants ~90 — far below the 2000 floor
+    void theHysteresisBandSurvivesTheFloor() {
+        InFlightWindow tight = window();
+        run(tight, 10, 8, 3_000, 1);   // 2 rows/s: the law wants ~20-40, far below the 1024 floor
 
-        assertEquals(2_000, tight.low(), "the configured low is a floor");
+        assertEquals(InFlightWindow.MIN_LOW_ROWS, tight.low(), "the floor holds");
         assertTrue(tight.high() > tight.low(),
                 "and high must stay above it, not collapse onto it: " + tight.low() + ".." + tight.high());
     }
 
+    /** The floor follows the queue: a node must hold two pages of the poller's queue. */
     @Test
-    void theConfiguredHighIsACeiling() {
-        InFlightWindow capped = new InFlightWindow(100, 900, INTERVAL, QUEUE_CAPACITY, "node-1");
-        run(capped, 5_000, 8, 200_000, 1);   // x=25000, far above the ceiling
+    void aLargeQueueRaisesTheFloor() {
+        InFlightWindow window = new InFlightWindow(INTERVAL, 2_500, "node-1");
+        window.observe(0, 0);
+        assertEquals(5_000, window.low(), "2 x 2500");
+    }
 
-        assertTrue(capped.high() <= 900, "configured high is a ceiling, got " + capped.high());
+    @Test
+    void highIsCappedAtTheSafetyCeiling() {
+        InFlightWindow capped = window();
+        run(capped, 100_000, 8, 2_000_000, 1);   // 20,000 rows/s: 40 s of it is far above the cap
+
+        assertTrue(capped.high() <= InFlightWindow.MAX_HIGH_ROWS, "capped, got " + capped.high());
     }
 
     /**
@@ -119,10 +127,11 @@ class InFlightWindowTest {
 
     /**
      * A window whose floor sits above anything the level reaches, so the node wants a refill on
-     * every single cycle — i.e. every cycle without one is a genuinely contended cycle.
+     * every single cycle — i.e. every cycle without one is a genuinely contended cycle. The floor
+     * is 2 x queue capacity = 5000.
      */
     private static InFlightWindow alwaysHungry() {
-        return new InFlightWindow(5_000, 100_000, INTERVAL, QUEUE_CAPACITY, "node-1");
+        return new InFlightWindow(INTERVAL, 2_500, "node-1");
     }
 
     /**
@@ -156,7 +165,7 @@ class InFlightWindowTest {
     @Test
     void cyclesWhereNoRefillWasNeededAreNotCountedAsContention() {
         InFlightWindow window = window();
-        // Consumption is tiny relative to the configured floor, so the level sits far above `low`
+        // Consumption is tiny relative to the floor, so the level sits far above `low`
         // and the node genuinely never needs a refill for long stretches.
         long level = 90_000;
         for (int cycle = 0; cycle <= 120; cycle++) {

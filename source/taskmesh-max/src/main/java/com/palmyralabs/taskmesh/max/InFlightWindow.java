@@ -12,10 +12,16 @@ import lombok.extern.slf4j.Slf4j;
  *
  * <h4>The law</h4>
  * <pre>
- *   x    = mean(last two consumption rates) * promotionIntervalSeconds   // rows consumed per cycle
- *   low  = 1.2 * x * X
- *   high = 1.5 * x * X
+ *   rate = mean(last two consumption rates)                 // rows consumed per second
+ *   low  = max(1024, 2 * queue, configured low, rate * 10 s * X)
+ *   high = min(configured high, 2 * low)
  * </pre>
+ *
+ * <p><b>Revised 2026-12-01</b> (was {@code low = 1.2x X}, {@code high = 1.5x X} with
+ * {@code x = rate * interval}, i.e. ~1.5 promotion intervals of work): the window now
+ * holds ~10 s of work at {@code low} and ~20 s at {@code high}, so every active
+ * partition can have a usable slice of it when the promoter shares it out by
+ * partition weight. 1024 is an absolute minimum.
  *
  * {@code x} is what the node eats in one promotion interval, so a window of {@code 1.2x..1.5x}
  * holds between one and one-and-a-half intervals of work — enough that a refill lands before the
@@ -48,8 +54,14 @@ import lombok.extern.slf4j.Slf4j;
 final class InFlightWindow {
 
     /** Fraction of x held before a refill triggers, and the level a refill fills to. */
-    private static final double LOW_FACTOR = 1.2;
-    private static final double HIGH_FACTOR = 1.5;
+    /** Seconds of consumption the window holds at its low mark (2026-12-01). */
+    static final double LOW_HORIZON_SECONDS = 10.0;
+    /** high = HIGH_FACTOR * low: with low at 10 s of work, high is 40 s (2026-12-01). */
+    static final double HIGH_FACTOR = 4.0;
+    /** Absolute minimum low mark, rows. */
+    static final int MIN_LOW_ROWS = 1024;
+    /** Hard safety cap on high, rows: the window is sized automatically, never configured. */
+    static final int MAX_HIGH_ROWS = 100_000;
 
     /** X's starting point and its hard bounds — configuration cannot move these. */
     static final double INITIAL_WIDENING = 1.6;
@@ -95,24 +107,23 @@ final class InFlightWindow {
     private double loggedWidening = INITIAL_WIDENING;
 
     /**
-     * @param configuredLow  {@code inFlightLowWatermark} — the floor the derived window may not go below,
-     *                       and the seed until two consumption samples exist
-     * @param configuredHigh {@code inFlightHighWatermark} — the ceiling the derived window may not exceed
+     * The window is derived entirely from consumption (2026-12-01): the configured
+     * {@code inFlightLowWatermark}/{@code inFlightHighWatermark} are not read. Floor
+     * {@code max(MIN_LOW_ROWS, 2 x regular queue)}, ceiling {@link #MAX_HIGH_ROWS}; until two
+     * consumption samples exist, low is the floor and high is {@code HIGH_FACTOR x floor}.
      */
-    InFlightWindow(int configuredLow, int configuredHigh, long promotionIntervalSeconds,
-                    int regularQueueCapacity, String nodeId) {
+    InFlightWindow(long promotionIntervalSeconds, int regularQueueCapacity, String nodeId) {
         // The floor answers a different question from consumption. However slow the workload, the
         // poller asks for a full page each cycle (the queue's regular lane), and a node holding
         // less than that can never fill one — every discovery query comes back short. Two pages of
         // headroom, derived from the queue rather than guessed, so it tracks if the queue is
         // resized. A consumer may raise it, never lower it below this.
-        int queueFloor = Math.max(1, 2 * regularQueueCapacity);
-        this.floorRows = Math.max(queueFloor, Math.max(1, configuredLow));
-        this.ceilingRows = Math.max(this.floorRows, configuredHigh);
+        this.floorRows = Math.max(MIN_LOW_ROWS, 2 * regularQueueCapacity);
+        this.ceilingRows = Math.max(this.floorRows, MAX_HIGH_ROWS);
         this.intervalSeconds = Math.max(1, promotionIntervalSeconds);
         this.nodeId = nodeId;
         this.low = this.floorRows;
-        this.high = this.ceilingRows;
+        this.high = coldHigh();
     }
 
     /**
@@ -153,16 +164,20 @@ final class InFlightWindow {
         }
 
         if (!warm) {
-            low = floorRows;             // not enough history yet: fall back to what was configured
-            high = ceilingRows;
+            low = floorRows;             // not enough history yet: the floor, and its 10-40 s band
+            high = coldHigh();
             return;
         }
-        double x = 0.5 * (rateA + rateB) * intervalSeconds;
-        low = clamp(LOW_FACTOR * x * widening);
+        double rate = 0.5 * (rateA + rateB);
+        low = clamp(rate * LOW_HORIZON_SECONDS * widening);
         // Derive high from the *clamped* low, so the hysteresis band survives the floor. Clamping
         // both independently collapsed them onto the floor whenever demand was lower than the
         // configured low, leaving low == high and no band at all.
-        high = (int) Math.min(ceilingRows, Math.max(low, Math.round(low * (HIGH_FACTOR / LOW_FACTOR))));
+        high = (int) Math.min(ceilingRows, Math.max(low, Math.round(low * HIGH_FACTOR)));
+    }
+
+    private int coldHigh() {
+        return (int) Math.min(ceilingRows, Math.round(floorRows * HIGH_FACTOR));
     }
 
     /**

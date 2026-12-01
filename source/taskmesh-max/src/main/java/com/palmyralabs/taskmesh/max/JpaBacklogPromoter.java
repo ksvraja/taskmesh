@@ -17,9 +17,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Map;
+import java.util.HashSet;
+import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 /**
@@ -126,9 +129,22 @@ public class JpaBacklogPromoter implements BacklogPromoter {
      * watermarks above act only as its floor and ceiling. Null keeps them fixed.
      */
     private final InFlightWindow window;
-    private final AtomicBoolean undersizedBatchWarned = new AtomicBoolean();
     /** Partitions whose backlog is held back (e.g. a paused Division). NONE unless the consumer supplies one. */
     private volatile PartitionHoldFilter holdFilter = PartitionHoldFilter.NONE;
+    /** Partition weights: with any supplied, each partition gets a weighted share of the window (2026-12-01). */
+    private volatile com.palmyralabs.taskmesh.api.PartitionWeights partitionWeights =
+            com.palmyralabs.taskmesh.api.PartitionWeights.NONE;
+    /** No partition may hold more than this fraction of the window, leaving room for one that appears. */
+    private volatile double maxPartitionShare = 0.8;
+    /** Regular queue slots and the promotion interval: they size the per-partition floor. */
+    private final int regularQueueCapacity;
+    private final long promotionIntervalSeconds;
+    /** Upper bound on the rows one tm_task select fetches. */
+    static final int MAX_BATCH = 4096;
+    /** Hard cap on tm_task selects in one promotion cycle (2026-12-01). */
+    static final int MAX_TASK_QUERIES = 8;
+    /** Rows stamped and inserted per committed transaction: a cycle's selection is written in these chunks. */
+    static final int COMMIT_CHUNK = 512;
 
     /**
      * @throws IllegalArgumentException if the watermarks are not a usable window —
@@ -168,9 +184,22 @@ public class JpaBacklogPromoter implements BacklogPromoter {
         this.nodeId = nodeId;
         this.lowWatermark = lowWatermark;
         this.highWatermark = highWatermark;
+        this.regularQueueCapacity = Math.max(1, regularQueueCapacity);
+        this.promotionIntervalSeconds = Math.max(1, promotionIntervalSeconds);
         this.window = adaptiveWindow
-                ? new InFlightWindow(lowWatermark, highWatermark, promotionIntervalSeconds, regularQueueCapacity, nodeId)
+                ? new InFlightWindow(promotionIntervalSeconds, regularQueueCapacity, nodeId)
                 : null;
+    }
+
+    /** Installs the consumer's partition weights; null restores {@code NONE} (one plain query, oldest first). */
+    public void setPartitionWeights(com.palmyralabs.taskmesh.api.PartitionWeights partitionWeights) {
+        this.partitionWeights = partitionWeights == null ? com.palmyralabs.taskmesh.api.PartitionWeights.NONE
+                : partitionWeights;
+    }
+
+    /** The most of the window one partition may hold, in (0, 1]. Default 0.8. */
+    public void setMaxPartitionShare(double maxPartitionShare) {
+        this.maxPartitionShare = maxPartitionShare > 0 && maxPartitionShare <= 1 ? maxPartitionShare : 0.8;
     }
 
     /** Installs the consumer's {@link PartitionHoldFilter}; null restores {@link PartitionHoldFilter#NONE}. */
@@ -215,17 +244,6 @@ public class JpaBacklogPromoter implements BacklogPromoter {
 
     @Override
     public int promote(String taskType, Instant now, int limit) {
-        // Silence is a bug: an undersized batch cannot refill the window in one cycle, which
-        // presents only as a queue that drains slowly with idle workers. Warned once, not per
-        // cycle — this is a configuration fact, not an event.
-        if (limit < highWatermark - lowWatermark && undersizedBatchWarned.compareAndSet(false, true)) {
-            log.warn("taskmesh.backlog-batch-size ({}) is smaller than the in-flight window it has to refill ({}..{}, "
-                    + "a deficit of {}). Promotion will need {} cycles to refill, so the window can empty between "
-                    + "cycles and workers will idle in front of the backlog. Raise backlog-batch-size to at least {}.",
-                    limit, lowWatermark, highWatermark, highWatermark - lowWatermark,
-                    (int) Math.ceil((double) (highWatermark - lowWatermark) / Math.max(1, limit)),
-                    highWatermark - lowWatermark);
-        }
         // Asked here, before promoteBatch opens its transaction: a filter that reads the database
         // must not need a second pooled connection while this thread holds one. A failure
         // promotes nothing this cycle rather than everything — a held partition stays held.
@@ -255,13 +273,84 @@ public class JpaBacklogPromoter implements BacklogPromoter {
         }
     }
 
+    private List<TmTaskEntity> fetchUnpromoted(String taskType, Set<String> excluded, int n) {
+        return excluded.isEmpty()
+                ? taskRepository.findUnpromoted(taskType, PageRequest.of(0, n))
+                : taskRepository.findUnpromotedExcluding(taskType, excluded, PageRequest.of(0, n));
+    }
+
+    /**
+     * Weighted shares of the window (2026-12-01). Each partition already in flight may hold up to
+     * {@code high x min(maxShare, its weight / sum of weights)} rows, never less than a floor
+     * derived from the queue ({@code regular queue / active partitions x promotion interval},
+     * capped at {@code high / active}); a partition not in flight yet starts with that floor.
+     * Candidates are taken oldest first into each partition's remaining room; partitions whose
+     * room is used up are excluded from the next round (pruned partitions, not a new query shape).
+     * A final round fills any space left ignoring shares — a slot never stays empty while there
+     * is backlog — and held partitions stay excluded throughout.
+     */
+    List<TmTaskEntity> selectByShare(String taskType, Set<String> held, int batch, int high, Instant now,
+            com.palmyralabs.taskmesh.api.PartitionWeights weights, int[] budget) {
+        Map<String, Long> inFlight = taskLedger.countClaimableByPartition(taskType, now);
+        int active = Math.max(1, inFlight.size());
+        double sumWeights = inFlight.keySet().stream().mapToDouble(k -> weights.weight(taskType, k)).sum();
+        long floorRows = Math.max(1, Math.min(high / active,
+                (long) Math.ceil((double) regularQueueCapacity / active * promotionIntervalSeconds)));
+        Map<String, Long> room = new HashMap<>();
+        inFlight.forEach((key, count) -> {
+            double share = sumWeights > 0 ? weights.weight(taskType, key) / sumWeights : 1.0;
+            long cap = Math.max(floorRows, Math.round(high * Math.min(maxPartitionShare, share)));
+            room.put(key, cap - count);
+        });
+
+        List<TmTaskEntity> chosen = new ArrayList<>(batch);
+        Set<String> chosenIds = new HashSet<>();
+        // Share rounds keep one select of the budget back for the final fill.
+        while (chosen.size() < batch && budget[0] > 1) {
+            Set<String> exclude = new HashSet<>(held);
+            room.forEach((key, left) -> {
+                if (left <= 0) {
+                    exclude.add(key);
+                }
+            });
+            int added = 0;
+            budget[0]--;
+            for (TmTaskEntity t : fetchUnpromoted(taskType, exclude, batch - chosen.size())) {
+                long left = room.computeIfAbsent(t.getPartitionKey(), k -> floorRows);
+                if (left <= 0 || chosenIds.contains(t.getTaskId())) {
+                    continue;
+                }
+                room.put(t.getPartitionKey(), left - 1);
+                chosen.add(t);
+                chosenIds.add(t.getTaskId());
+                added++;
+            }
+            if (added == 0) {
+                break;
+            }
+        }
+        if (chosen.size() < batch && budget[0] > 0) {
+            budget[0]--;
+            for (TmTaskEntity t : fetchUnpromoted(taskType, held, batch)) {
+                if (chosen.size() >= batch) {
+                    break;
+                }
+                if (chosenIds.add(t.getTaskId())) {
+                    chosen.add(t);
+                }
+            }
+        }
+        return chosen;
+    }
+
     private int promoteBatch(String taskType, Instant rawNow, int limit, Set<String> excluded) {
         // Truncated to microseconds because promoted_at doubles as this call's marker for
         // findPromotedAt, and the column is TIMESTAMP(6): an Instant's nanoseconds are discarded on
         // write, so the value read back would never equal the full-precision value passed in, and
         // the slice would come back empty every single time.
         Instant now = rawNow.truncatedTo(ChronoUnit.MICROS);
-        Integer promoted = transactionTemplate.execute(status -> {
+        // Step 1 (read only): measure the window and work out how many rows this cycle wants.
+        int[] wanted = transactionTemplate.execute(status -> {
             // Measure first: the deficit, not `limit`, governs how many rows this cycle wants.
             // countClaimable applies pullPending's eligibility exactly — node-scoped and
             // backoff-gated — so a row this node cannot actually pick up right now does not count
@@ -278,54 +367,113 @@ public class JpaBacklogPromoter implements BacklogPromoter {
                 high = window.high();
             }
             if (claimable >= low) {
-                return 0;   // still inside the window — nothing to do this cycle
+                return null;   // still inside the window — nothing to do this cycle
             }
-            int batch = (int) Math.min(limit, high - claimable);
-            if (batch <= 0) {
-                return 0;
-            }
-            // No partition criterion at all unless something is actually held.
-            List<TmTaskEntity> candidates = excluded.isEmpty()
-                    ? taskRepository.findUnpromoted(taskType, PageRequest.of(0, batch))
-                    : taskRepository.findUnpromotedExcluding(taskType, excluded, PageRequest.of(0, batch));
-            if (candidates.isEmpty()) {
-                return 0;
-            }
-
-            // Claim the slice BEFORE creating any hot row. Every node scans the same oldest rows,
-            // so without an atomic gate here two promoters both act on the same slice and the loser
-            // dies on a PK violation. Stamping first — guarded by promoted_at IS NULL — makes this
-            // the same one-winner UPDATE the claim path uses: the loser's UPDATE touches 0 rows and
-            // it takes the next slice on its following cycle, having written nothing.
-            List<String> candidateIds = candidates.stream().map(TmTaskEntity::getTaskId).toList();
-            // Pruning hint only (see stampPromoted): oldest-first slices usually span 1-3 keys.
-            Set<String> partitionKeys = candidates.stream().map(TmTaskEntity::getPartitionKey)
-                    .collect(Collectors.toSet());
-            int won = taskRepository.stampPromoted(taskType, partitionKeys, candidateIds, now);
-            if (won == 0) {
-                log.debug("Promotion of {} lost the whole slice to a peer node; taking the next one next cycle", taskType);
-                return 0;
-            }
-
-            // One set-based INSERT ... SELECT for the whole slice, scoped to the rows this call
-            // stamped — a partially-won slice must not create hot rows for a peer's share. This
-            // used to be a per-row loop costing ~3N+4 statements; it is now exactly one, so a
-            // 500-row batch no longer floods the same connections the drain is using.
-            //
-            // Rows are reserved to THIS node deliberately: the window is measured per node
-            // (countClaimable is node-scoped), so each node promotes and owns its own working set.
-            // That is what gives every node its own low..high of available work, and means a node
-            // only ever claims rows reserved to itself — no cross-node claim contention at all.
-            // The reservation window still lets a peer steal the set if this node dies.
-            int inserted = inFlightRepository.insertPromotedSlice(taskType, partitionKeys, candidateIds, now, nodeId,
-                    TmTaskEntities.UNBOUNDED_MAX_RETRIES);
-            if (window != null) {
-                // The window has to know what we added, or the next cycle reads our own promotion
-                // as consumption and the rate estimate runs away.
-                window.promoted(inserted);
-            }
-            return inserted;
+            // The fill: back up to high, and never more than the engine's limit (the BacklogPromoter
+            // contract; the max tier passes no limit for THROTTLED promotion). The selects below
+            // fetch it in pieces of at most MAX_BATCH rows.
+            int fill = (int) Math.min(limit, high - claimable);
+            return fill <= 0 ? null : new int[] { fill, high };
         });
-        return promoted == null ? 0 : promoted;
+        if (wanted == null) {
+            return 0;
+        }
+        int target = wanted[0];
+        int high = wanted[1];
+
+        // Step 2: select up to MAX_BATCH rows at a time and write each selection in committed chunks
+        // of COMMIT_CHUNK rows, one transaction each. tm_task selects are budgeted per cycle:
+        // ceil(fill / MAX_BATCH) + 2, never more than MAX_TASK_QUERIES — share rounds, the final
+        // fill and re-selects all draw on it. Every node selects the same oldest rows, so a peer
+        // may stamp some first: a chunk that wins nothing drops the rest of its selection; one that
+        // wins part keeps going; either way the next select picks up the shortfall. A selection
+        // shorter than asked, with nothing lost, means the backlog is used up: the cycle ends.
+        int[] budget = { Math.min(MAX_TASK_QUERIES, (int) Math.ceil((double) target / MAX_BATCH) + 2) };
+        com.palmyralabs.taskmesh.api.PartitionWeights weights = partitionWeights;
+        int total = 0;
+        int chunkNo = 0;
+        while (total < target && budget[0] > 0) {
+            int need = Math.min(MAX_BATCH, target - total);
+            List<TmTaskEntity> selected = transactionTemplate.execute(status -> selectCandidates(taskType, excluded,
+                    need, high, now, weights, budget));
+            if (selected == null || selected.isEmpty()) {
+                break;
+            }
+            if (weights != com.palmyralabs.taskmesh.api.PartitionWeights.NONE) {
+                // Every chunk a weighted mix of partitions, so the poller — which reads
+                // tm_in_flight by next_retry_at — sees the mix, not one partition at a time.
+                selected = WeightedInterleave.order(selected, TmTaskEntity::getTaskType, TmTaskEntity::getPartitionKey,
+                        weights, false);
+            }
+            boolean lost = false;
+            for (int from = 0; from < selected.size(); from += COMMIT_CHUNK) {
+                List<TmTaskEntity> candidates = selected.subList(from, Math.min(selected.size(), from + COMMIT_CHUNK));
+                // Each chunk its own timestamp (cycle time + chunk number, in microseconds): it is
+                // the chunk's promoted_at marker and its rows' next_retry_at, so the poller reads the
+                // window chunk by chunk, in the order written.
+                Instant marker = now.plus(chunkNo++, ChronoUnit.MICROS);
+                Integer written = transactionTemplate.execute(status -> writeChunk(taskType, candidates, marker));
+                int won = written == null ? 0 : written;
+                total += won;
+                if (won < candidates.size()) {
+                    lost = true;
+                    if (won == 0) {
+                        break;   // the whole chunk went to a peer: so did the rest of this selection
+                    }
+                }
+            }
+            if (lost) {
+                log.debug("Promotion of {} lost rows to a peer node; {} of {} promoted so far", taskType, total, target);
+            } else if (selected.size() < need) {
+                break;   // backlog used up for now
+            }
+        }
+        return total;
+    }
+
+    private List<TmTaskEntity> selectCandidates(String taskType, Set<String> excluded, int need, int high, Instant now,
+            com.palmyralabs.taskmesh.api.PartitionWeights weights, int[] budget) {
+        if (weights == com.palmyralabs.taskmesh.api.PartitionWeights.NONE) {
+            budget[0]--;
+            return fetchUnpromoted(taskType, excluded, need);
+        }
+        return selectByShare(taskType, excluded, need, high, now, weights, budget);
+    }
+
+    /** Stamps and inserts one chunk of selected candidates; returns the hot rows created (0 if a peer had them all). */
+    private int writeChunk(String taskType, List<TmTaskEntity> candidates, Instant now) {
+
+        // Claim the slice BEFORE creating any hot row. Every node scans the same oldest rows,
+        // so without an atomic gate here two promoters both act on the same slice and the loser
+        // dies on a PK violation. Stamping first — guarded by promoted_at IS NULL — makes this
+        // the same one-winner UPDATE the claim path uses: the loser's UPDATE touches 0 rows and
+        // it selects again (see promoteBatch), having written nothing.
+        List<String> candidateIds = candidates.stream().map(TmTaskEntity::getTaskId).toList();
+        // Pruning hint only (see stampPromoted): oldest-first slices usually span 1-3 keys.
+        Set<String> partitionKeys = candidates.stream().map(TmTaskEntity::getPartitionKey)
+                .collect(Collectors.toSet());
+        int won = taskRepository.stampPromoted(taskType, partitionKeys, candidateIds, now);
+        if (won == 0) {
+            return 0;
+        }
+
+        // One set-based INSERT ... SELECT for the whole slice, scoped to the rows this call
+        // stamped — a partially-won slice must not create hot rows for a peer's share. This
+        // used to be a per-row loop costing ~3N+4 statements; it is now exactly one, so a
+        // 500-row batch no longer floods the same connections the drain is using.
+        //
+        // Rows are reserved to THIS node deliberately: the window is measured per node
+        // (countClaimable is node-scoped), so each node promotes and owns its own working set.
+        // That is what gives every node its own low..high of available work, and means a node
+        // only ever claims rows reserved to itself — no cross-node claim contention at all.
+        // The reservation window still lets a peer steal the set if this node dies.
+        int inserted = inFlightRepository.insertPromotedSlice(taskType, partitionKeys, candidateIds, now, nodeId,
+                TmTaskEntities.UNBOUNDED_MAX_RETRIES);
+        if (window != null) {
+            // The window has to know what we added, or the next cycle reads our own promotion
+            // as consumption and the rate estimate runs away.
+            window.promoted(inserted);
+        }
+        return inserted;
     }
 }

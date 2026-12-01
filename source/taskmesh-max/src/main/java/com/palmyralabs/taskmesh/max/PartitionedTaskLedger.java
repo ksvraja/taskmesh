@@ -104,6 +104,16 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
     private volatile com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter =
             com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE;
 
+    /** Partition weights (e.g. per-Division source health): the poll result is interleaved by them. */
+    private volatile com.palmyralabs.taskmesh.api.PartitionWeights partitionWeights =
+            com.palmyralabs.taskmesh.api.PartitionWeights.NONE;
+
+    /** Installs the consumer's partition weights; null restores {@code NONE} (today's order). */
+    public void setPartitionWeights(com.palmyralabs.taskmesh.api.PartitionWeights partitionWeights) {
+        this.partitionWeights = partitionWeights == null ? com.palmyralabs.taskmesh.api.PartitionWeights.NONE
+                : partitionWeights;
+    }
+
     /** Installs the consumer's hold filter; null restores {@code NONE}. */
     public void setPartitionHoldFilter(com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter) {
         this.holdFilter = holdFilter == null ? com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE : holdFilter;
@@ -307,8 +317,15 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
 
     @Override
     public List<TaskRef> pullPending(Instant now, int limit) {
-        return inFlightRepository.findClaimable(nodeInfoProvider.nodeId(), now,
+        List<TaskRef> rows = inFlightRepository.findClaimable(nodeInfoProvider.nodeId(), now,
                 now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout), PageRequest.of(0, limit));
+        com.palmyralabs.taskmesh.api.PartitionWeights weights = partitionWeights;
+        if (weights == com.palmyralabs.taskmesh.api.PartitionWeights.NONE || rows.size() <= 1) {
+            return rows;
+        }
+        // Same rows, reordered (and probe-capped) by partition weight: the engine pushes them into its
+        // FIFO queue in this order, so a slow partition's tasks are fewer and spread out (2026-12-01).
+        return WeightedInterleave.order(rows, weights);
     }
 
     /**
@@ -324,6 +341,16 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
     public long countClaimable(Instant now) {
         return inFlightRepository.countClaimable(nodeInfoProvider.nodeId(), now,
                 now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout));
+    }
+
+    /** {@link #countClaimable} for one task type, per partition key. */
+    public java.util.Map<String, Long> countClaimableByPartition(String taskType, Instant now) {
+        java.util.Map<String, Long> out = new java.util.HashMap<>();
+        for (Object[] row : inFlightRepository.countClaimableByPartition(taskType, nodeInfoProvider.nodeId(), now,
+                now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout))) {
+            out.put((String) row[0], ((Number) row[1]).longValue());
+        }
+        return out;
     }
 
     @Override

@@ -264,4 +264,22 @@ public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, Ta
                          @Param("reservationCutoff") Instant reservationCutoff,
                          @Param("affinityCutoff") Instant affinityCutoff,
                          @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff);
+
+    /** {@link #countClaimable} for one task type, per partition (2026-12-01: per-partition window shares). */
+    @Query("SELECT f.partitionKey, COUNT(f) FROM TmInFlightEntity f "
+            + "WHERE f.taskType = :taskType AND f.nextRetryAt <= :now AND ("
+            + "     f.status IS NULL "
+            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.QUEUED    AND f.nodeId = :nodeId) "
+            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.QUEUED    AND (f.nodeId IS NULL OR f.updatedAt < :reservationCutoff)) "
+            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.YIELDED   AND f.nodeId = :nodeId) "
+            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.YIELDED   AND (f.nodeId IS NULL OR f.updatedAt < :reservationCutoff)) "
+            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED   AND f.nodeId = :nodeId) "
+            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.RELEASED  AND f.nodeId = :nodeId AND f.updatedAt >= :affinityCutoff) "
+            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.RELEASED  AND (f.updatedAt IS NULL OR f.updatedAt < :affinityCutoff)) "
+            + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED   AND f.updatedAt < :claimTimeoutCutoff)"
+            + ") GROUP BY f.partitionKey")
+    java.util.List<Object[]> countClaimableByPartition(@Param("taskType") String taskType, @Param("nodeId") String nodeId, @Param("now") Instant now,
+                         @Param("reservationCutoff") Instant reservationCutoff,
+                         @Param("affinityCutoff") Instant affinityCutoff,
+                         @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff);
 }

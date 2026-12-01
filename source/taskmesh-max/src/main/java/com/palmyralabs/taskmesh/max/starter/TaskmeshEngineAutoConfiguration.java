@@ -67,7 +67,7 @@ import java.util.List;
  * bean — deliberately not auto-discovered.
  */
 @AutoConfiguration(after = TaskmeshJpaAutoConfiguration.class)
-@EnableConfigurationProperties(TaskmeshProperties.class)
+@EnableConfigurationProperties({ TaskmeshProperties.class, TaskmeshMaxProperties.class })
 @ConditionalOnBean(TmTaskRepository.class)
 @EnableScheduling
 @Slf4j
@@ -133,12 +133,15 @@ public class TaskmeshEngineAutoConfiguration {
     public ClaimStrategy claimStrategy(TaskmeshProperties properties, TmTaskRepository taskRepository,
             TmInFlightRepository inFlightRepository, @Qualifier("taskmeshTransactionTemplate") TransactionTemplate transactionTemplate,
             NodeInfoProvider nodeInfoProvider, RetryPolicy retryPolicy,
-            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionHoldFilter> holdFilter) {
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionHoldFilter> holdFilter,
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionWeights> weights) {
         // Optional: a consumer that holds partitions (e.g. paused Divisions) supplies a
         // PartitionHoldFilter bean; the ledger then defers those partitions' retries at claim time.
+        // Optional too: PartitionWeights, by which the poll result is interleaved.
         return ProfileFactories.claimStrategy(properties, taskRepository, inFlightRepository,
                 transactionTemplate, nodeInfoProvider, retryPolicy,
-                holdFilter.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE));
+                holdFilter.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE),
+                weights.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionWeights.NONE));
     }
 
     /**
@@ -169,12 +172,17 @@ public class TaskmeshEngineAutoConfiguration {
             TmInFlightRepository inFlightRepository, @Qualifier("claimStrategy") ClaimStrategy claimStrategy,
             NodeInfoProvider nodeInfoProvider,
             @Qualifier("taskmeshTransactionTemplate") TransactionTemplate transactionTemplate,
-            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionHoldFilter> holdFilter) {
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionHoldFilter> holdFilter,
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionWeights> weights,
+            TaskmeshMaxProperties maxProperties) {
         // Optional: a consumer that holds partitions back (e.g. paused Divisions) supplies a
-        // PartitionHoldFilter bean; without one, everything is promoted as before.
+        // PartitionHoldFilter bean; without one, everything is promoted as before. With
+        // PartitionWeights, the window is shared out by partition weight.
         return ProfileFactories.backlogPromoter(properties, taskRepository, inFlightRepository,
                 transactionTemplate, claimStrategy, nodeInfoProvider,
-                holdFilter.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE));
+                holdFilter.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE),
+                weights.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionWeights.NONE),
+                maxProperties.getPartitionMaxShare());
     }
 
     @Bean

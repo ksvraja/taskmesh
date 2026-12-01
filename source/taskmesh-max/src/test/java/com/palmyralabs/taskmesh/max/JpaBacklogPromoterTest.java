@@ -15,6 +15,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -230,9 +231,12 @@ class JpaBacklogPromoterTest {
         assertEquals(5, hotRows());
 
         // Three tasks reach a terminal outcome, which deletes their hot rows: level 5 -> 2.
+        // Use the rows actually promoted: rows enqueued in one clock tick tie on created_at,
+        // so which five were promoted is not fixed.
+        List<String> promoted = promotedIds("W3");
         transactionTemplate.executeWithoutResult(status -> {
             for (int i = 0; i < 3; i++) {
-                inFlightRepository.deleteByTaskTypeAndTaskId("W3", "W3-" + i);
+                inFlightRepository.deleteByTaskTypeAndTaskId("W3", promoted.get(i));
             }
         });
         assertEquals(2, hotRows(), "precondition: the level dipped below the low watermark");
@@ -300,10 +304,11 @@ class JpaBacklogPromoterTest {
         assertEquals(2, backingOff.countClaimable(Instant.now()), "window filled");
 
         // Both promoted tasks fail retryably — within budget, so they keep their hot rows.
+        // The rows actually promoted (enqueue timestamps tie, so not necessarily B-0 and B-1).
+        List<String> promoted = promotedIds("B");
         transactionTemplate.executeWithoutResult(status -> {
-            for (int i = 0; i < 2; i++) {
-                TaskRef ref = new TaskRef("B", "B-" + i, P);
-                ledgerClaimAndRetry(backingOff, ref);
+            for (String id : promoted) {
+                ledgerClaimAndRetry(backingOff, new TaskRef("B", id, P));
             }
         });
 
@@ -315,6 +320,11 @@ class JpaBacklogPromoterTest {
                 "so as far as the poller is concerned the window is empty, and promotion refills it");
         assertEquals(4, hotRows(),
                 "and tm_in_flight now exceeds the window — backed-off retries sit on top of it, by design");
+    }
+
+    private List<String> promotedIds(String taskType) {
+        return inFlightRepository.findAll().stream().filter(r -> r.getTaskType().equals(taskType))
+                .map(r -> r.getTaskId()).sorted().toList();
     }
 
     private void ledgerClaimAndRetry(PartitionedTaskLedger against, TaskRef ref) {

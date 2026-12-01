@@ -47,9 +47,19 @@ final class ProfileFactories {
                                         TmTaskRepository taskRepository, TmInFlightRepository inFlightRepository,
                                         TransactionTemplate transactionTemplate, NodeInfoProvider nodeInfoProvider, RetryPolicy retryPolicy,
                                         com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter) {
+        return claimStrategy(properties, taskRepository, inFlightRepository, transactionTemplate, nodeInfoProvider,
+                retryPolicy, holdFilter, com.palmyralabs.taskmesh.api.PartitionWeights.NONE);
+    }
+
+    static ClaimStrategy claimStrategy(TaskmeshProperties properties,
+                                        TmTaskRepository taskRepository, TmInFlightRepository inFlightRepository,
+                                        TransactionTemplate transactionTemplate, NodeInfoProvider nodeInfoProvider, RetryPolicy retryPolicy,
+                                        com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter,
+                                        com.palmyralabs.taskmesh.api.PartitionWeights weights) {
         PartitionedTaskLedger ledger = claimStrategyUnfiltered(properties, taskRepository, inFlightRepository,
                 transactionTemplate, nodeInfoProvider, retryPolicy);
         ledger.setPartitionHoldFilter(holdFilter);
+        ledger.setPartitionWeights(weights);
         return ledger;
     }
 
@@ -112,6 +122,22 @@ final class ProfileFactories {
         return promoter;
     }
 
+    /** As above, plus partition weights: the promoter then shares the window out by them. */
+    static BacklogPromoter backlogPromoter(TaskmeshProperties properties, TmTaskRepository taskRepository,
+                                            TmInFlightRepository inFlightRepository, TransactionTemplate transactionTemplate,
+                                            ClaimStrategy claimStrategy, NodeInfoProvider nodeInfoProvider,
+                                            com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter,
+                                            com.palmyralabs.taskmesh.api.PartitionWeights weights,
+                                            double maxPartitionShare) {
+        BacklogPromoter promoter = backlogPromoter(properties, taskRepository, inFlightRepository, transactionTemplate,
+                claimStrategy, nodeInfoProvider, holdFilter);
+        if (promoter instanceof JpaBacklogPromoter throttled) {
+            throttled.setPartitionWeights(weights);
+            throttled.setMaxPartitionShare(maxPartitionShare);
+        }
+        return promoter;
+    }
+
     private static BacklogPromoter backlogPromoterUnfiltered(TaskmeshProperties properties, TmTaskRepository taskRepository,
                                             TmInFlightRepository inFlightRepository, TransactionTemplate transactionTemplate,
                                             ClaimStrategy claimStrategy, NodeInfoProvider nodeInfoProvider) {
@@ -122,7 +148,7 @@ final class ProfileFactories {
             case THROTTLED -> new JpaBacklogPromoter(taskRepository, inFlightRepository, transactionTemplate,
                     (PartitionedTaskLedger) claimStrategy, nodeInfoProvider.nodeId(),
                     properties.getInFlightLowWatermark(), properties.getInFlightHighWatermark(),
-                    properties.isAdaptiveInFlightWindow(), properties.getBacklogIntervalSeconds(),
+                    properties.isAdaptiveInFlightWindow(), THROTTLED_TICK_SECONDS,
                     Math.max(1, properties.getQueueCapacity() - SchedulingConfig.PRIORITY_QUEUE_CAPACITY));
         };
     }
@@ -145,8 +171,19 @@ final class ProfileFactories {
                 .adaptivePolling(properties.isAdaptivePolling())
                 .pollMinMillis(properties.getPollMinMillis())
                 .pollMaxMillis(properties.getPollMaxMillis())
-                .backlogBatchSize(properties.getBacklogBatchSize())
-                .backlogIntervalSeconds(properties.getBacklogIntervalSeconds())
+                // THROTTLED promotion (2026-12-01): the engine ticks the promoter every
+                // THROTTLED_TICK_SECONDS and the window sizes each fill, so backlog-interval-seconds
+                // and backlog-batch-size do not apply. EAGER keeps both as configured.
+                .backlogBatchSize(throttled(properties) ? Integer.MAX_VALUE : properties.getBacklogBatchSize())
+                .backlogIntervalSeconds(throttled(properties) ? THROTTLED_TICK_SECONDS
+                        : properties.getBacklogIntervalSeconds())
                 .build();
+    }
+
+    /** The throttled promoter's fixed tick: it counts tm_in_flight this often and promotes below low. */
+    static final int THROTTLED_TICK_SECONDS = 2;
+
+    private static boolean throttled(TaskmeshProperties properties) {
+        return properties.getBacklogPromotion() == com.palmyralabs.taskmesh.starter.BacklogPromotion.THROTTLED;
     }
 }
