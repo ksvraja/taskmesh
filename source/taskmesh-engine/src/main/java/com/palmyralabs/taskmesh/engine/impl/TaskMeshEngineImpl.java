@@ -1,5 +1,6 @@
 package com.palmyralabs.taskmesh.engine.impl;
 
+import java.util.Collection;
 import com.palmyralabs.taskmesh.api.AttemptCounters;
 import com.palmyralabs.taskmesh.api.ActorType;
 import com.palmyralabs.taskmesh.api.AuditEvent;
@@ -32,6 +33,7 @@ import com.palmyralabs.taskmesh.api.TerminalOutcome;
 import com.palmyralabs.taskmesh.api.TerminalDisposition;
 import com.palmyralabs.taskmesh.api.TimeoutPolicy;
 import com.palmyralabs.taskmesh.engine.TaskMeshEngine;
+import com.palmyralabs.taskmesh.exception.TaskInterruptedException;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -199,7 +201,11 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
         backlogScheduler.shutdownNow();
         workerPool.shutdown();
         try {
-            workerPool.awaitTermination(30, TimeUnit.SECONDS);
+            // Running tasks yield at their next checkpoint; the wait covers one blocked call.
+            if (!workerPool.awaitTermination(schedulingConfig.getShutdownWaitSeconds(), TimeUnit.SECONDS)) {
+                log.warn("taskmesh engine stopping with tasks still running after {} s; their leases will "
+                        + "recover them", schedulingConfig.getShutdownWaitSeconds());
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
@@ -342,7 +348,7 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
      * up.
      */
     @Override
-    public void enqueueAll(java.util.Collection<TaskRef> taskRefs) {
+    public void enqueueAll(Collection<TaskRef> taskRefs) {
         if (taskRefs.isEmpty()) {
             return;
         }
@@ -515,120 +521,138 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
 
     /** Reason code for a task terminated at claim time because its budget was already spent (D33). */
     private static final String RETRY_BUDGET_EXHAUSTED = "RETRY_BUDGET_EXHAUSTED";
+    /** Reason code of a confirmed yield (2026-12-02); the processor's message travels as the summary. */
+    private static final String YIELDED = "YIELDED";
 
+    /**
+     * One execution of one task: claim, then run, then record the outcome. Each scenario is its own
+     * method below — terminated at claim, no processor, completed, yielded, failed, ownership lost,
+     * JVM error.
+     */
     private void attempt(TaskRef taskRef) {
-        // Paused: do not claim new work — leave it QUEUED for pickup on resume. This also
-        // covers the enqueue()/execute() fast-path, which reaches here without the poller.
+        // Paused: do not claim — the row stays QUEUED for pickup on resume (also covers the
+        // enqueue()/execute() fast path, which reaches here without the poller).
         if (pauseController.isPauseRequested()) {
             return;
         }
-        // Phase 2 — Claim. ClaimStrategy opens no transaction of its own; the boundary is ours,
-        // which is what lets a claim that turns out to be terminal (D33's exhausted-at-claim path)
-        // commit its terminal write and the consumer's onTerminal together.
+        // ClaimStrategy opens no transaction of its own: a claim that turns out terminal (D33) commits
+        // its terminal write and the consumer's onTerminal together, inside ours.
         ClaimOutcome claimOutcome = claimAndNotify(taskRef);
         if (claimOutcome == ClaimOutcome.LOST) {
-            return; // silent, normal — not logged above debug, per runtime-flow.md
+            return; // silent and normal
         }
-        // Read fresh off the row right after claim, rather than an engine-local counter — that
-        // wouldn't survive a JVM restart or agree across nodes. Already the current execution's
-        // own (attempt_count, retry_count) — no further +1. See TaskLedger#counters.
+        // Read off the row, not an engine-local counter: survives restarts, agrees across nodes.
         AttemptCounters counters = taskLedger.counters(taskRef);
-
         if (claimOutcome == ClaimOutcome.EXHAUSTED) {
-            // D33: retry budget is spent at claim time, so a task whose previous execution died
-            // without ever releasing is terminated here rather than reclaimed forever. The ledger
-            // has already written the cold FAILED snapshot and deleted the hot row — there is no
-            // claim left to release — so all that remains is the same bookkeeping a release-side
-            // exhaustion does (D19 symmetry). Never silent: this is exactly the failure that used
-            // to disappear.
-            log.warn("Task {} terminated at claim: retry budget exhausted with no reported outcome "
-                    + "(attempt {}, retry {}) — the previous execution's node died or lost its lease",
-                    taskRef, counters.attemptCount(), counters.retryCount());
-            incidentStore.open(new Incident(taskRef, RETRY_BUDGET_EXHAUSTED,
-                    "Retry budget exhausted with no reported outcome — the previous execution's node "
-                            + "lost its lease or died without releasing", Instant.now()));
-            recordHistory(new HistoryEvent(taskRef, counters.attemptCount(), counters.retryCount(),
-                    HistoryEventType.FAILED, RETRY_BUDGET_EXHAUSTED, Instant.now(), nodeInfoProvider.nodeId()));
-            metricsReporter.taskFailed(taskRef.taskType(), RETRY_BUDGET_EXHAUSTED);
+            terminatedAtClaim(taskRef, counters);
             return;
         }
         metricsReporter.taskClaimed(taskRef.taskType());
-
-        // Phase 3 — Pre-dispatch
         if (!processorRegistry.isRegistered(taskRef.taskType())) {
-            // D7: unregistered task_type fails loudly, doesn't burn a retry attempt.
-            incidentStore.open(new Incident(taskRef, "NO_PROCESSOR",
-                    "No TaskProcessor registered for task type '" + taskRef.taskType() + "'", Instant.now()));
-            claimStrategy.release(taskRef, ReleaseRequest.failedTerminal("NO_PROCESSOR", "No TaskProcessor registered"));
-            recordHistory(new HistoryEvent(taskRef, counters.attemptCount(), counters.retryCount(), HistoryEventType.FAILED, "NO_PROCESSOR", Instant.now(), nodeInfoProvider.nodeId()));
+            noProcessor(taskRef, counters);
             return;
         }
-        TaskProcessor processor = processorRegistry.lookup(taskRef.taskType());
-        PayloadProvider payloadProvider = payloadProviderFactory.getProvider(taskRef.taskType());
+        execute(taskRef, counters, processorRegistry.lookup(taskRef.taskType()));
+    }
 
+    /**
+     * D33: the retry budget is spent at claim, so a task whose previous execution died without
+     * releasing is terminated here. The ledger has already written the FAILED snapshot and removed
+     * the hot row; what remains is the bookkeeping a release-side exhaustion does. Never silent.
+     */
+    private void terminatedAtClaim(TaskRef taskRef, AttemptCounters counters) {
+        log.warn("Task {} terminated at claim: retry budget exhausted with no reported outcome "
+                + "(attempt {}, retry {}) — the previous execution's node died or lost its lease",
+                taskRef, counters.attemptCount(), counters.retryCount());
+        incidentStore.open(new Incident(taskRef, RETRY_BUDGET_EXHAUSTED,
+                "Retry budget exhausted with no reported outcome — the previous execution's node "
+                        + "lost its lease or died without releasing", Instant.now()));
+        history(taskRef, counters, HistoryEventType.FAILED, RETRY_BUDGET_EXHAUSTED);
+        metricsReporter.taskFailed(taskRef.taskType(), RETRY_BUDGET_EXHAUSTED);
+    }
+
+    /** D7: an unregistered task type fails loudly, without burning a retry. */
+    private void noProcessor(TaskRef taskRef, AttemptCounters counters) {
+        incidentStore.open(new Incident(taskRef, "NO_PROCESSOR",
+                "No TaskProcessor registered for task type '" + taskRef.taskType() + "'", Instant.now()));
+        claimStrategy.release(taskRef, ReleaseRequest.failedTerminal("NO_PROCESSOR", "No TaskProcessor registered"));
+        history(taskRef, counters, HistoryEventType.FAILED, "NO_PROCESSOR");
+    }
+
+    /** Runs the processor and routes its outcome. */
+    private void execute(TaskRef taskRef, AttemptCounters counters, TaskProcessor processor) {
         Duration timeout = timeoutPolicy.timeoutFor(taskRef.taskType());
         Instant deadline = Instant.now().plus(timeout);
-        DefaultTaskContext ctx = new DefaultTaskContext(taskRef, counters, payloadProvider, heartbeatStrategy, pauseController,
+        DefaultTaskContext ctx = new DefaultTaskContext(taskRef, counters,
+                payloadProviderFactory.getProvider(taskRef.taskType()), heartbeatStrategy, pauseController,
                 () -> shutdownRequested, transactionRunner, schedulingConfig.getRenewIntervalMillis());
-        recordHistory(new HistoryEvent(taskRef, counters.attemptCount(), counters.retryCount(), HistoryEventType.STARTED, null, Instant.now(), nodeInfoProvider.nodeId()));
-
-        // Phase 4 — Execution
+        history(taskRef, counters, HistoryEventType.STARTED, null);
         Instant startedAt = Instant.now();
         try {
-            // Its own short transaction, before any work is done. A consumer projection learns
-            // here that the task is alive — including that an operator re-ran it, which nothing
-            // else in the engine would tell it (see TaskProcessor#onStart). A throw travels the
-            // ordinary classified-failure path below, so a broken hook is retried and bounded
-            // rather than silently skipped.
+            // onStart in its own short transaction, before any work: a consumer projection learns the
+            // task is alive (an operator re-run included). A throw takes the ordinary failure path.
             transactionRunner.call(() -> {
                 processor.onStart(ctx);
                 return null;
             });
-
             processor.process(ctx);
-
             if (!ctx.isOwnershipValid()) {
-                // Phase 6 — lost ownership mid-execution: no release, audit-only history.
-                recordHistory(new HistoryEvent(taskRef, counters.attemptCount(), counters.retryCount(), HistoryEventType.OWNERSHIP_LOST, null, Instant.now(), nodeInfoProvider.nodeId()));
+                ownershipLost(taskRef, counters, null);
                 return;
             }
             if (Instant.now().isAfter(deadline)) {
-                // Q-TIMEOUT: detection only, not preemption.
+                // Detection only, not preemption.
                 incidentStore.open(new Incident(taskRef, "TIMEOUT_EXCEEDED",
                         "Task exceeded its declared timeout of " + timeout, Instant.now()));
             }
-
-            // Phase 5a — Success
-            releaseAndNotify(taskRef, ReleaseRequest.completed(), counters, processor, ctx);
-            recordHistory(new HistoryEvent(taskRef, counters.attemptCount(), counters.retryCount(), HistoryEventType.COMPLETED, null, Instant.now(), nodeInfoProvider.nodeId()));
-            metricsReporter.taskCompleted(taskRef.taskType(), Duration.between(startedAt, Instant.now()));
+            completed(taskRef, counters, processor, ctx, startedAt);
         } catch (Exception failure) {
             if (!ctx.isOwnershipValid()) {
-                recordHistory(new HistoryEvent(taskRef, counters.attemptCount(), counters.retryCount(), HistoryEventType.OWNERSHIP_LOST,
-                        summarize(failure), Instant.now(), nodeInfoProvider.nodeId()));
-                return;
+                ownershipLost(taskRef, counters, summarize(failure));
+            } else if (isConfirmedYield(taskRef, failure)) {
+                yieldWork(taskRef, counters, failure, processor, ctx);
+            } else {
+                handleFailure(taskRef, counters, failure, processor, ctx);
             }
-            handleFailure(taskRef, counters, failure, processor, ctx);
         } catch (Error error) {
-            // An Error (OOM, AssertionError, NoClassDefFoundError, ...) is a JVM/environment-level
-            // failure, not classifiable task data — never routed through FailureClassifier (its
-            // contract is Exception only) and never burns a retry attempt against a bug that will
-            // just re-throw identically. Released immediately as terminal/incident-worthy, matching
-            // how NO_PROCESSOR is handled, rather than silently stranding the claim forever (the gap
-            // this whole catch clause exists to close — see TaskMeshEngineFailureModesTest).
-            if (!ctx.isOwnershipValid()) {
-                recordHistory(new HistoryEvent(taskRef, counters.attemptCount(), counters.retryCount(), HistoryEventType.OWNERSHIP_LOST,
-                        summarize(error), Instant.now(), nodeInfoProvider.nodeId()));
-                throw error;
-            }
-            incidentStore.open(new Incident(taskRef, "PROCESSOR_ERROR", summarize(error), Instant.now()));
-            releaseAndNotify(taskRef, ReleaseRequest.failedTerminal("PROCESSOR_ERROR", summarize(error)),
-                    counters, processor, ctx);
-            recordHistory(new HistoryEvent(taskRef, counters.attemptCount(), counters.retryCount(), HistoryEventType.FAILED, "PROCESSOR_ERROR",
-                    Instant.now(), nodeInfoProvider.nodeId()));
-            metricsReporter.taskFailed(taskRef.taskType(), "PROCESSOR_ERROR");
-            throw error; // cleanup done — don't swallow it; let it still surface via the worker thread's own error path
+            jvmError(taskRef, counters, error, processor, ctx);
+            throw error; // cleanup done — let it surface on the worker thread
         }
+    }
+
+    private void completed(TaskRef taskRef, AttemptCounters counters, TaskProcessor processor,
+                           DefaultTaskContext ctx, Instant startedAt) {
+        releaseAndNotify(taskRef, ReleaseRequest.completed(), counters, processor, ctx);
+        history(taskRef, counters, HistoryEventType.COMPLETED, null);
+        metricsReporter.taskCompleted(taskRef.taskType(), Duration.between(startedAt, Instant.now()));
+    }
+
+    /** Lost the lease mid-execution: the work is another node's now — no release, history only. */
+    private void ownershipLost(TaskRef taskRef, AttemptCounters counters, String detail) {
+        history(taskRef, counters, HistoryEventType.OWNERSHIP_LOST, detail);
+    }
+
+    /**
+     * An Error (OOM, AssertionError, ...) is environmental, not classifiable task data: never through
+     * the FailureClassifier, never a retry against a bug that re-throws identically. Released as
+     * terminal with an incident rather than stranding the claim (TaskMeshEngineFailureModesTest).
+     */
+    private void jvmError(TaskRef taskRef, AttemptCounters counters, Error error, TaskProcessor processor,
+                          DefaultTaskContext ctx) {
+        if (!ctx.isOwnershipValid()) {
+            ownershipLost(taskRef, counters, summarize(error));
+            return;
+        }
+        incidentStore.open(new Incident(taskRef, "PROCESSOR_ERROR", summarize(error), Instant.now()));
+        releaseAndNotify(taskRef, ReleaseRequest.failedTerminal("PROCESSOR_ERROR", summarize(error)),
+                counters, processor, ctx);
+        history(taskRef, counters, HistoryEventType.FAILED, "PROCESSOR_ERROR");
+        metricsReporter.taskFailed(taskRef.taskType(), "PROCESSOR_ERROR");
+    }
+
+    private void history(TaskRef taskRef, AttemptCounters counters, HistoryEventType type, String detail) {
+        recordHistory(new HistoryEvent(taskRef, counters.attemptCount(), counters.retryCount(), type, detail,
+                Instant.now(), nodeInfoProvider.nodeId()));
     }
 
     /**
@@ -749,6 +773,43 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
     }
 
     /** Phase 5b/5c — retryable or terminal failure. */
+    /**
+     * A yield (2026-12-02) needs both sides: the processor stopped at a safe point and asks to
+     * hand the work back ({@link TaskInterruptedException#isYield()}), and the engine confirms a
+     * reason to — it is stopping, or the cluster is paused. Anything else takes the ordinary
+     * failure path, so a misplaced yield costs a retry instead of looping for free.
+     */
+    private boolean isConfirmedYield(TaskRef taskRef, Throwable failure) {
+        TaskInterruptedException interrupted = null;
+        for (Throwable t = failure; t != null && interrupted == null; t = t.getCause()) {
+            if (t instanceof TaskInterruptedException tie) {
+                interrupted = tie;
+            }
+        }
+        if (interrupted == null || !interrupted.isYield()) {
+            return false;
+        }
+        if (shutdownRequested || pauseController.isPauseRequested()) {
+            return true;
+        }
+        log.warn("Task {} asked to yield ({}) but the engine is neither stopping nor paused; "
+                + "treated as a retry", taskRef, interrupted.getMessage());
+        return false;
+    }
+
+    /** Hands unfinished work back as YIELDED: no retry charged, no backoff, not terminal. */
+    private void yieldWork(TaskRef taskRef, AttemptCounters counters, Exception failure,
+                           TaskProcessor processor, DefaultTaskContext ctx) {
+        ReleaseOutcome outcome = releaseAndNotify(taskRef, ReleaseRequest.yielded(YIELDED, summarize(failure)),
+                counters, processor, ctx);
+        HistoryEventType type = outcome == ReleaseOutcome.LOST_OWNERSHIP ? HistoryEventType.OWNERSHIP_LOST
+                : HistoryEventType.YIELDED;
+        history(taskRef, counters, type, summarize(failure));
+        if (outcome != ReleaseOutcome.LOST_OWNERSHIP) {
+            metricsReporter.taskYielded(taskRef.taskType(), summarize(failure));
+        }
+    }
+
     private void handleFailure(TaskRef taskRef, AttemptCounters counters, Exception failure,
                                 TaskProcessor processor, DefaultTaskContext ctx) {
         Classification classification = failureClassifier.classify(failure);
@@ -759,12 +820,10 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
         ReleaseOutcome outcome = releaseAndNotify(taskRef, request, counters, processor, ctx);
 
         switch (outcome) {
-            case LOST_OWNERSHIP -> recordHistory(new HistoryEvent(
-                    taskRef, counters.attemptCount(), counters.retryCount(), HistoryEventType.OWNERSHIP_LOST, summarize(failure), Instant.now(), nodeInfoProvider.nodeId()));
+            case LOST_OWNERSHIP -> ownershipLost(taskRef, counters, summarize(failure));
             case OK -> {
                 if (classification.retryable()) {
-                    recordHistory(new HistoryEvent(
-                            taskRef, counters.attemptCount(), counters.retryCount(), HistoryEventType.RETRIED, classification.reasonCode(), Instant.now(), nodeInfoProvider.nodeId()));
+                    history(taskRef, counters, HistoryEventType.RETRIED, classification.reasonCode());
                     metricsReporter.taskRetried(taskRef.taskType(), classification.reasonCode());
                 } else {
                     openTerminalIncident(taskRef, counters, classification, failure);
@@ -777,7 +836,7 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
     private void openTerminalIncident(TaskRef taskRef, AttemptCounters counters, Classification classification, Exception failure) {
         String reasonCode = classification.reasonCode();
         incidentStore.open(new Incident(taskRef, reasonCode, summarize(failure), Instant.now()));
-        recordHistory(new HistoryEvent(taskRef, counters.attemptCount(), counters.retryCount(), HistoryEventType.FAILED, reasonCode, Instant.now(), nodeInfoProvider.nodeId()));
+        history(taskRef, counters, HistoryEventType.FAILED, reasonCode);
         metricsReporter.taskFailed(taskRef.taskType(), reasonCode);
     }
 

@@ -62,6 +62,136 @@ class PartitionedTaskLedgerRunningCapTest {
         return rows.stream().filter(r -> r.partitionKey().equals(partition)).count();
     }
 
+    /**
+     * A capped partition's older rows crowd the page (2026-12-02 two-node bench: throughput fell to
+     * ~10% while the other partitions' rows waited): the room check keeps 2 of them, and the
+     * rest of the page must still fill from the other partitions.
+     */
+    @Test
+    void aPageCrowdedByACappedPartitionStillFillsFromTheOthers() {
+        Instant t0 = Instant.now().minusSeconds(60);
+        for (int i = 0; i < 30; i++) {
+            ledger.enqueue(new TaskRef("C", "CROWD-" + i, "CROWD"));
+        }
+        promoter.promote("C", t0, 30);   // older: sorts first
+        for (int i = 0; i < 10; i++) {
+            ledger.enqueue(new TaskRef("C", "OTHER-" + i, "OTHER"));
+        }
+        promoter.promote("C", t0.plusSeconds(30), 10);
+        ledger.setPartitionWeights(new PartitionWeights() {
+            @Override
+            public int maxRunning(String taskType, String partitionKey) {
+                return "CROWD".equals(partitionKey) ? 2 : Integer.MAX_VALUE;
+            }
+        });
+
+        List<TaskRef> page = ledger.pullPending(Instant.now(), 16).stream()
+                .filter(r -> r.taskType().equals("C")).toList();
+        assertEquals(2, count(page, "CROWD"), "cap 2: room for 2");
+        assertEquals(10, count(page, "OTHER"), "the rest of the page fills from the other partition");
+    }
+
+    /**
+     * Node A on the two-node bench (2026-12-02): SLOW runs 5 of its cap 6 with older rows queued,
+     * DOWN is at its cap, HEALTHY's rows are newer. The page is mostly SLOW's own running rows and
+     * its queue; HEALTHY must still be handed out.
+     */
+    @Test
+    void ownRunningRowsAndANearlyFullPartitionDoNotStarveANewerHealthyOne() {
+        Instant t0 = Instant.now().minusSeconds(120);
+        for (int i = 0; i < 40; i++) {
+            ledger.enqueue(new TaskRef("N", "SLOWX-" + i, "SLOWX"));
+            ledger.enqueue(new TaskRef("N", "DOWN-" + i, "DOWN"));
+        }
+        promoter.promote("N", t0, 80);
+        for (int i = 0; i < 30; i++) {
+            ledger.enqueue(new TaskRef("N", "HEALTHY-" + i, "HEALTHY"));
+        }
+        promoter.promote("N", t0.plusSeconds(60), 30);
+        ledger.setPartitionWeights(new PartitionWeights() {
+            @Override
+            public int maxRunning(String taskType, String partitionKey) {
+                return switch (partitionKey) {
+                    case "SLOWX" -> 6;
+                    case "DOWN" -> 2;
+                    default -> Integer.MAX_VALUE;
+                };
+            }
+        });
+        int claimedSlow = 0;
+        int claimedDown = 0;
+        for (TaskRef r : ledger.pullPending(Instant.now(), 100)) {
+            if (r.partitionKey().equals("SLOWX") && claimedSlow < 5 && ledger.claim(r) == ClaimOutcome.WON) {
+                claimedSlow++;
+            }
+            if (r.partitionKey().equals("DOWN") && claimedDown < 2 && ledger.claim(r) == ClaimOutcome.WON) {
+                claimedDown++;
+            }
+        }
+        assertEquals(5, claimedSlow);
+        assertEquals(2, claimedDown);
+        List<TaskRef> page = ledger.pullPending(Instant.now(), 16).stream().filter(r -> r.taskType().equals("N")).toList();
+        System.out.println("[nodeA] page=" + page.stream().map(TaskRef::partitionKey).toList());
+        assertTrue(count(page, "HEALTHY") >= 8, "HEALTHY handed out: " + count(page, "HEALTHY"));
+    }
+
+    /**
+     * Run 6 on the two-node bench (2026-12-02): two capped partitions ahead in the order (SLOW2 and
+     * DOWN2, both with old rows) and a newer healthy one. The page is SLOW2's, the single refill is
+     * DOWN2's, and HEALTHY2 gets nothing — ~17 tasks a poll and idle workers. The refill loop looks
+     * past both.
+     */
+    @Test
+    void twoCappedPartitionsAheadStillLeaveRoomForAHealthyOne() {
+        Instant t0 = Instant.now().minusSeconds(180);
+        for (int i = 0; i < 80; i++) {
+            ledger.enqueue(new TaskRef("M", "SLOW2-" + i, "SLOW2"));
+        }
+        promoter.promote("M", t0, 80);
+        for (int i = 0; i < 80; i++) {
+            ledger.enqueue(new TaskRef("M", "DOWN2-" + i, "DOWN2"));
+        }
+        promoter.promote("M", t0.plusSeconds(60), 80);
+        for (int i = 0; i < 80; i++) {
+            ledger.enqueue(new TaskRef("M", "HEALTHY2-" + i, "HEALTHY2"));
+        }
+        promoter.promote("M", t0.plusSeconds(120), 80);
+        ledger.setPartitionWeights(new PartitionWeights() {
+            @Override
+            public int maxRunning(String taskType, String partitionKey) {
+                return switch (partitionKey) {
+                    case "SLOW2" -> 11;
+                    case "DOWN2" -> 6;
+                    default -> Integer.MAX_VALUE;
+                };
+            }
+        });
+        List<TaskRef> page = ledger.pullPending(Instant.now(), 59).stream().filter(r -> r.taskType().equals("M")).toList();
+        System.out.println("[run6] page=" + page.stream().collect(java.util.stream.Collectors.groupingBy(
+                TaskRef::partitionKey, java.util.stream.Collectors.counting())));
+        assertEquals(11, count(page, "SLOW2"));
+        assertEquals(6, count(page, "DOWN2"));
+        assertEquals(42, count(page, "HEALTHY2"), "the rest of the page from the healthy partition");
+    }
+
+    /**
+     * Tasks handed out but still waiting in the execution queue use up their partition's room
+     * (2026-12-02): a second poll before any claim hands SLOW nothing more.
+     */
+    @Test
+    void tasksWaitingInTheQueueUseUpTheRoom() {
+        List<TaskRef> first = ledger.pullPending(Instant.now(), 100);
+        assertEquals(2, count(first, "SLOW"));
+        List<TaskRef> second = ledger.pullPending(Instant.now(), 100);
+        assertEquals(0, count(second, "SLOW"), "2 waiting = cap 2: SLOW is full and left out of the page");
+        List<TaskRef> slow = first.stream().filter(r -> r.partitionKey().equals("SLOW")).toList();
+        ledger.claim(slow.get(0));
+        ledger.release(slow.get(0), ReleaseRequest.completed());
+        List<TaskRef> third = ledger.pullPending(Instant.now(), 100);
+        assertEquals(1, third.stream().filter(r -> r.partitionKey().equals("SLOW") && !first.contains(r)).count(),
+                "one picked up and done, one still waiting: room for one new");
+    }
+
     @Test
     void aPollHandsOutNoMoreThanThePartitionsRoom() {
         List<TaskRef> page = ledger.pullPending(Instant.now(), 100);

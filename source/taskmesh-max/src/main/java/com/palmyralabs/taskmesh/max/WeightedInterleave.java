@@ -1,5 +1,6 @@
 package com.palmyralabs.taskmesh.max;
 
+import java.util.function.Function;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -38,8 +39,8 @@ final class WeightedInterleave {
      * Any rows, keyed by task type and partition. With {@code probe} false nothing is dropped —
      * the promoter's use: it orders a whole selection so every commit chunk is a weighted mix.
      */
-    static <T> List<T> order(List<T> rows, java.util.function.Function<T, String> taskType,
-            java.util.function.Function<T, String> partitionKey, PartitionWeights weights, boolean probe) {
+    static <T> List<T> order(List<T> rows, Function<T, String> taskType,
+            Function<T, String> partitionKey, PartitionWeights weights, boolean probe) {
         Map<String, Deque<T>> groups = new LinkedHashMap<>();
         for (T row : rows) {
             groups.computeIfAbsent(taskType.apply(row) + '\u0000' + partitionKey.apply(row), k -> new ArrayDeque<>())

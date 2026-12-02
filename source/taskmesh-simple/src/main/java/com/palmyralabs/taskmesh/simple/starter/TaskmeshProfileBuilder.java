@@ -264,6 +264,7 @@ public final class TaskmeshProfileBuilder {
                         .batchSize(properties.getBatchSize())
                         .queryIntervalSeconds(properties.getQueryIntervalSeconds())
                         .renewIntervalMillis(properties.renewIntervalMillis())
+                        .shutdownWaitSeconds(properties.getShutdownWaitSeconds())
                         .queueCapacity(properties.getQueueCapacity())
                         .adaptivePolling(properties.isAdaptivePolling())
                         .pollMinMillis(properties.getPollMinMillis())

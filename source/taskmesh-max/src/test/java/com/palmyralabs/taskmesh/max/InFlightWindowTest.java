@@ -294,4 +294,39 @@ class InFlightWindowTest {
         assertTrue(window.widening() >= InFlightWindow.MIN_WIDENING,
                 "never below the floor, got " + window.widening());
     }
+
+    /**
+     * D5 drain (2026-12-02, paired with the bench drain run): the backlog runs out, the window falls
+     * to its floor; work returns, the window grows back at most doubling per cycle. The cycle counts
+     * are what the bench should show at 2 s ticks.
+     */
+    @Test
+    void d5DrainToTheFloorThenRampBack() {
+        InFlightWindow w = window();
+        long level = 2_000;
+        int cycle = 0;
+        for (; cycle < 30; cycle++) {                       // steady: 100 rows per cycle, refilled
+            w.observe(level, (long) cycle * INTERVAL * SECOND);
+            level -= 100;
+            w.promoted(100);
+            level += 100;
+        }
+        int steadyLow = w.low();
+        for (; cycle < 60; cycle++) {                       // backlog empty: drains, nothing to promote
+            w.observe(level, (long) cycle * INTERVAL * SECOND);
+            level = Math.max(0, level - 100);
+        }
+        int drainedLow = w.low();
+        int rampCycles = 0;
+        for (; cycle < 120 && w.low() < steadyLow * 0.9; cycle++, rampCycles++) {
+            w.observe(level, (long) cycle * INTERVAL * SECOND);   // work back: 100 per cycle, refilled
+            level = Math.max(0, level - 100);
+            w.promoted(100);
+            level += 100;
+        }
+        System.out.println("[D5] steadyLow=" + steadyLow + " drainedLow=" + drainedLow + " rampCycles=" + rampCycles);
+        assertTrue(drainedLow < steadyLow, "drained " + drainedLow + " < steady " + steadyLow);
+        assertEquals(64, drainedLow, "an idle node falls to the floor");
+        assertTrue(rampCycles <= 10, "back to 90% of the steady window in " + rampCycles + " cycles");
+    }
 }

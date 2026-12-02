@@ -18,9 +18,10 @@ public enum HistoryLevel {
     /** Terminal outcomes only — lowest write volume, for high-event-rate REACTIVE workloads. */
     MINIMAL(EnumSet.of(HistoryEventType.COMPLETED, HistoryEventType.FAILED, HistoryEventType.RETRIED)),
 
-    /** + STARTED/OWNERSHIP_LOST/PAUSED — one row per attempt boundary, BATCH's coarse mode. */
+    /** + STARTED/OWNERSHIP_LOST/PAUSED/YIELDED — one row per attempt boundary, BATCH's coarse mode. */
     STANDARD(EnumSet.of(HistoryEventType.STARTED, HistoryEventType.COMPLETED, HistoryEventType.FAILED,
-            HistoryEventType.RETRIED, HistoryEventType.OWNERSHIP_LOST, HistoryEventType.PAUSED)),
+            HistoryEventType.RETRIED, HistoryEventType.OWNERSHIP_LOST, HistoryEventType.PAUSED,
+            HistoryEventType.YIELDED)),
 
     /** Everything, including HEARTBEAT — HIGH_VOLUME's Kafka-durable-audit-log requirement. */
     VERBOSE(EnumSet.allOf(HistoryEventType.class));

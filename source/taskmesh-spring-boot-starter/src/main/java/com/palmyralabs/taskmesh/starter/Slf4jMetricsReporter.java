@@ -28,4 +28,9 @@ public class Slf4jMetricsReporter implements MetricsReporter {
     public void taskFailed(String taskType, String reasonCode) {
         log.error("{} failed terminally, reason={}", taskType, reasonCode);
     }
+
+    @Override
+    public void taskYielded(String taskType, String reason) {
+        log.info("{} yielded, no retry charged: {}", taskType, reason);
+    }
 }

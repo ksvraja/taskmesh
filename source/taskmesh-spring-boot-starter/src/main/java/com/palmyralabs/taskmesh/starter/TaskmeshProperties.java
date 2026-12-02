@@ -45,6 +45,12 @@ public class TaskmeshProperties {
     private long claimTimeoutSeconds = 300;
     /** How long a freshly enqueued QUEUED row stays reserved to the enqueuing node before another node may steal it. */
     private long reservationSeconds = 60;
+    /**
+     * How long a graceful stop waits for running tasks to yield (2026-12-02). The process
+     * manager's stop timeout (podman/docker {@code stop -t}, systemd {@code TimeoutStopSec})
+     * must exceed it.
+     */
+    private int shutdownWaitSeconds = 60;
     private int maxRetries = 10;
     private long backoffBaseMinutes = 2;
     private long backoffCapMinutes = 60;

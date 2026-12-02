@@ -95,6 +95,15 @@ public class SchedulingConfig {
     @Builder.Default
     private int safetyNetPollSeconds = 30;
 
+    /**
+     * How long {@code stop()} waits for running tasks to reach their next checkpoint and yield
+     * (2026-12-02). Sized to outlast one blocked call (a 60 s socket timeout): work still running
+     * when it expires is recovered by the lease instead, with one retry charged. The process
+     * manager's stop timeout must be longer, or it kills the JVM first.
+     */
+    @Builder.Default
+    private int shutdownWaitSeconds = 60;
+
     /** BacklogPromoter.promote() batch size per task type, per cycle. */
     @Builder.Default
     private int backlogBatchSize = 50;

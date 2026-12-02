@@ -289,4 +289,12 @@ public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, Ta
                          @Param("affinityCutoff") Instant affinityCutoff,
                          @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff);
 
+    /** {@link #countClaimable} per task type and partition (2026-12-02): {@code [taskType, partitionKey, count]}. */
+    @Query("SELECT f.taskType, f.partitionKey, COUNT(f) FROM TmInFlightEntity f " + CLAIMABLE_WHERE
+            + " GROUP BY f.taskType, f.partitionKey")
+    List<Object[]> countClaimableByPartition(@Param("nodeId") String nodeId, @Param("now") Instant now,
+                                             @Param("reservationCutoff") Instant reservationCutoff,
+                                             @Param("affinityCutoff") Instant affinityCutoff,
+                                             @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff);
+
 }

@@ -13,20 +13,11 @@ import lombok.extern.slf4j.Slf4j;
  * <h4>The law</h4>
  * <pre>
  *   rate = mean(last two consumption rates)                 // rows consumed per second
- *   low  = max(1024, 2 * queue, configured low, rate * 10 s * X)
- *   high = min(configured high, 2 * low)
+ *   low  = max(64, 2 x regular queue, rate x 10 s x X)
+ *   high = min(100,000, 4 x low)                            // and at most double per cycle
  * </pre>
- *
- * <p><b>Revised 2026-12-01</b> (was {@code low = 1.2x X}, {@code high = 1.5x X} with
- * {@code x = rate * interval}, i.e. ~1.5 promotion intervals of work): the window now
- * holds ~10 s of work at {@code low} and ~20 s at {@code high}, so every active
- * partition can have a usable slice of it when the promoter shares it out by
- * partition weight. 1024 is an absolute minimum.
- *
- * {@code x} is what the node eats in one promotion interval, so a window of {@code 1.2x..1.5x}
- * holds between one and one-and-a-half intervals of work — enough that a refill lands before the
- * node runs dry, and no more. Rate times interval rather than a raw per-cycle count: the two are
- * the same number today, but only the rate stays meaningful if the interval is retuned.
+ * So the window holds ~10 s of work at {@code low} and ~40 s at {@code high}
+ * ({@link #highSeconds()}), which is also each partition's share horizon in {@link PromotionTargets}.
  *
  * <h4>X is measured, not controlled</h4>
  * Every node scans the same oldest unpromoted rows and exactly one wins the slice
@@ -183,6 +174,11 @@ final class InFlightWindow {
             high = (int) maxHigh;
             low = Math.max(floorRows, Math.min(low, (int) Math.round(high / HIGH_FACTOR)));
         }
+    }
+
+    /** Seconds of consumption the window holds at its high mark: 4 x 10 s x X (2026-12-02). */
+    double highSeconds() {
+        return LOW_HORIZON_SECONDS * HIGH_FACTOR * widening;
     }
 
     private int coldHigh() {

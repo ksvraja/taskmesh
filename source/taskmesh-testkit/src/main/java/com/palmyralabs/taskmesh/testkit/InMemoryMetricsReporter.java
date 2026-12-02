@@ -18,6 +18,7 @@ public class InMemoryMetricsReporter implements MetricsReporter {
     private final List<Completion> completions = new CopyOnWriteArrayList<>();
     private final List<ReasonedEvent> retries = new CopyOnWriteArrayList<>();
     private final List<ReasonedEvent> failures = new CopyOnWriteArrayList<>();
+    private final List<ReasonedEvent> yields = new CopyOnWriteArrayList<>();
 
     @Override
     public void taskClaimed(String taskType) {
@@ -37,6 +38,15 @@ public class InMemoryMetricsReporter implements MetricsReporter {
     @Override
     public void taskFailed(String taskType, String reasonCode) {
         failures.add(new ReasonedEvent(taskType, reasonCode));
+    }
+
+    @Override
+    public void taskYielded(String taskType, String reason) {
+        yields.add(new ReasonedEvent(taskType, reason));
+    }
+
+    public List<ReasonedEvent> yields() {
+        return List.copyOf(yields);
     }
 
     public List<String> claimed() {
