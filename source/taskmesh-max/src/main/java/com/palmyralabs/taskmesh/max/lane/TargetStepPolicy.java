@@ -22,9 +22,12 @@ public final class TargetStepPolicy implements AllotmentStepPolicy {
         this.reduction = reduction;
     }
 
-    /** Defaults: target 0.7 of the way from R to D, ±5% dead band, gap growth (gain 10), ratio reduction. */
+    /**
+     * Defaults: target halfway from R to D (0.5; was 0.7 until 2026-12-03, which on the bench held
+     * busy Divisions ~50% past their source knee), ±5% dead band, gap growth (gain 10), ratio reduction.
+     */
     public static TargetStepPolicy defaults() {
-        return new TargetStepPolicy(0.7, 0.05, AllotmentGrowth.gap(10), AllotmentReduction.ratio());
+        return new TargetStepPolicy(0.5, 0.05, AllotmentGrowth.gap(10), AllotmentReduction.ratio());
     }
 
     public long targetMicros(PartitionSignal s) {

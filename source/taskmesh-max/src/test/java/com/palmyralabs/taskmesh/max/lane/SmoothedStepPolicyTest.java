@@ -5,10 +5,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
-/** The smoothed policy with the perfmock thresholds: R 110 ms, D 200 ms, so T = 173 ms. */
+/** The smoothed policy at fraction 0.7 with the perfmock thresholds: R 110 ms, D 200 ms, so T = 173 ms. */
 class SmoothedStepPolicyTest {
 
-    private final TargetStepPolicy base = TargetStepPolicy.defaults();
+    private final TargetStepPolicy base = new TargetStepPolicy(0.7, 0.05, AllotmentGrowth.gap(10),
+            AllotmentReduction.ratio());
     private final SmoothedStepPolicy policy = new SmoothedStepPolicy(base, 0.3);
 
     private static PartitionSignal signal(long growthMs, long reductionMs) {

@@ -146,9 +146,10 @@ public class TaskmeshProperties {
 
         /**
          * Signal-driven allotments (2026-12-03): the target latency sits this far from R to D,
-         * {@code T = R + (D − R) × targetFraction}.
+         * {@code T = R + (D − R) × targetFraction}. 0.5 (was 0.7 until 2026-12-03: on the bench 0.7 held
+         * busy Divisions ~50% past their source knee).
          */
-        private double targetFraction = 0.7;
+        private double targetFraction = 0.5;
 
         /** No step while latency is within this fraction of the target. */
         private double deadBand = 0.05;

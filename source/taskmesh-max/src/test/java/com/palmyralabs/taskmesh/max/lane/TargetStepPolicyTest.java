@@ -4,10 +4,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import org.junit.jupiter.api.Test;
 
-/** The default target policy with the bench thresholds: R 200 ms, D 320 ms, so T = 284 ms. */
+/** The target policy at fraction 0.7 with the bench thresholds: R 200 ms, D 320 ms, so T = 284 ms. */
 class TargetStepPolicyTest {
 
-    private final TargetStepPolicy policy = TargetStepPolicy.defaults();
+    private final TargetStepPolicy policy = new TargetStepPolicy(0.7, 0.05, AllotmentGrowth.gap(10),
+            AllotmentReduction.ratio());
+
+    @Test
+    void theDefaultTargetIsHalfwayFromRecoverToDegrade() {
+        assertEquals(260_000, TargetStepPolicy.defaults().targetMicros(new PartitionSignal(0, 0, 200_000, 320_000)));
+    }
 
     private int step(long growthMs, long reductionMs, int allotment) {
         return policy.step(new PartitionSignal(growthMs * 1000, reductionMs * 1000, 200_000, 320_000), allotment);
