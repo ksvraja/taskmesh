@@ -13,7 +13,8 @@ import com.palmyralabs.taskmesh.max.repository.TmTaskRepository;
  * Writes one chunk of selected rows into {@code tm_in_flight}: stamp {@code promoted_at} first (the
  * one-winner gate — every node selects the same oldest rows, and a peer that stamped a row first
  * keeps it), then one set-based {@code INSERT ... SELECT} for the rows this call won, reserved to
- * this node. The caller commits each chunk in its own transaction.
+ * this node, each with {@code created_at = marker + its position} so the chunk keeps the order it was
+ * given. The caller commits each chunk in its own transaction.
  */
 final class PromotionChunkWriter {
 
@@ -38,8 +39,9 @@ final class PromotionChunkWriter {
         if (taskRepository.stampPromoted(taskType, partitions, ids, marker) == 0) {
             return 0;
         }
-        int inserted = inFlightRepository.insertPromotedSlice(taskType, partitions, ids, marker, nodeId,
-                TmTaskEntities.UNBOUNDED_MAX_RETRIES);
+        // In the given order: created_at = marker + position, which the poller sorts by (2026-12-02).
+        int inserted = inFlightRepository.insertPromotedInOrder(taskType, List.copyOf(partitions), ids, marker,
+                nodeId, TmTaskEntities.UNBOUNDED_MAX_RETRIES);
         if (window != null) {
             // The window must know what was added, or it reads this promotion as consumption.
             window.promoted(inserted);

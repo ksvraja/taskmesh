@@ -38,7 +38,7 @@ import java.util.List;
  * {@link TaskRef} so it propagates to {@code TaskContext}/history/incident
  * construction without a lookup back to {@code tm_task}.
  */
-public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, TaskId> {
+public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, TaskId>, TmInFlightOrderedInsert {
 
     /**
      * Defers a retry of a held partition: only {@code next_retry_at} (and {@code updated_at})
@@ -125,7 +125,7 @@ public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, Ta
             + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED   AND f.updatedAt < :claimTimeoutCutoff)" + ")";
 
     @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
-            + CLAIMABLE_WHERE + " ORDER BY f.nextRetryAt ASC")
+            + CLAIMABLE_WHERE + " ORDER BY f.nextRetryAt ASC, f.createdAt ASC")
     List<TaskRef> findClaimable(@Param("nodeId") String nodeId,
                                  @Param("now") Instant now, @Param("reservationCutoff") Instant reservationCutoff,
                                  @Param("affinityCutoff") Instant affinityCutoff,
@@ -137,13 +137,39 @@ public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, Ta
      */
     @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
             + CLAIMABLE_WHERE + " AND NOT (f.taskType = :cappedType AND f.partitionKey IN :capped)"
-            + " ORDER BY f.nextRetryAt ASC")
+            + " ORDER BY f.nextRetryAt ASC, f.createdAt ASC")
     List<TaskRef> findClaimableExcluding(@Param("nodeId") String nodeId,
                                  @Param("now") Instant now, @Param("reservationCutoff") Instant reservationCutoff,
                                  @Param("affinityCutoff") Instant affinityCutoff,
                                  @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff,
                                  @Param("cappedType") String cappedType,
                                  @Param("capped") java.util.Collection<String> capped, Pageable pageable);
+
+    /**
+     * {@link #findClaimable} for one partition (2026-12-03): the partitioned poller's dedicated query.
+     * Same eligibility block, same order.
+     */
+    @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
+            + CLAIMABLE_WHERE + " AND f.partitionKey = :partitionKey"
+            + " ORDER BY f.nextRetryAt ASC, f.createdAt ASC")
+    List<TaskRef> findClaimableInPartition(@Param("nodeId") String nodeId,
+                                 @Param("now") Instant now, @Param("reservationCutoff") Instant reservationCutoff,
+                                 @Param("affinityCutoff") Instant affinityCutoff,
+                                 @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff,
+                                 @Param("partitionKey") String partitionKey, Pageable pageable);
+
+    /**
+     * {@link #findClaimable} without the given partitions, of every task type (2026-12-03): the
+     * partitioned poller's query for everything else, which also finds partitions it has not seen.
+     */
+    @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
+            + CLAIMABLE_WHERE + " AND f.partitionKey NOT IN :excluded"
+            + " ORDER BY f.nextRetryAt ASC, f.createdAt ASC")
+    List<TaskRef> findClaimableNotInPartitions(@Param("nodeId") String nodeId,
+                                 @Param("now") Instant now, @Param("reservationCutoff") Instant reservationCutoff,
+                                 @Param("affinityCutoff") Instant affinityCutoff,
+                                 @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff,
+                                 @Param("excluded") java.util.Collection<String> excluded, Pageable pageable);
 
     /** This node's running (CLAIMED) tasks (2026-12-01) — at most its pool size. */
     @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "

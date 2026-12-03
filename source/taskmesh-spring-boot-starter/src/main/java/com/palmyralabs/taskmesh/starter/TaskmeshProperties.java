@@ -117,6 +117,28 @@ public class TaskmeshProperties {
     private BacklogPromotion backlogPromotion = BacklogPromotion.EAGER;
 
     /**
+     * In-memory queue and poller ({@link QueueMode}, 2026-12-03). {@code PARTITIONED} is honoured by
+     * taskmesh-max only; with it the worker pool follows the partitions' allotments, which the
+     * consumer steers each cycle through the lane's {@code PartitionAllotments}.
+     */
+    private QueueMode queueMode = QueueMode.FIFO;
+
+    /** {@code PARTITIONED} queue settings ({@code taskmesh.partition.*}). */
+    private Partition partition = new Partition();
+
+    /** Settings of the {@code PARTITIONED} queue (2026-12-03). */
+    @Getter
+    @Setter
+    public static class Partition {
+        /**
+         * The fewest threads a partition's allotment shrinks to, and the least it starts with. At one
+         * thread a partition yields too few latency samples to show its own recovery (bench FAILREC,
+         * 2026-12-03); higher values recover faster but leave a struggling source more load.
+         */
+        private int minAllotment = 2;
+    }
+
+    /**
      * {@code THROTTLED} promotion only — top {@code tm_in_flight} back up once it
      * falls below this, and stop at {@link #inFlightHighWatermark}. The gap between
      * the two is hysteresis: it stops a busy queue being re-topped by a handful of

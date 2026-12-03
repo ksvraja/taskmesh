@@ -22,16 +22,11 @@ class WeightedInterleaveTest {
         return out;
     }
 
-    private static PartitionWeights weights(Map<String, Double> w, Map<String, Integer> probe) {
+    private static PartitionWeights weights(Map<String, Double> w) {
         return new PartitionWeights() {
             @Override
             public double weight(String taskType, String partitionKey) {
                 return w.getOrDefault(partitionKey, 1.0);
-            }
-
-            @Override
-            public int probeLimit(String taskType, String partitionKey) {
-                return probe.getOrDefault(partitionKey, Integer.MAX_VALUE);
             }
         };
     }
@@ -48,7 +43,7 @@ class WeightedInterleaveTest {
         List<TaskRef> in = new ArrayList<>(rows("A", 8));
         in.addAll(rows("B", 8));
         in.addAll(rows("C", 8));
-        List<TaskRef> out = WeightedInterleave.order(in, weights(Map.of("C", 0.25), Map.of()));
+        List<TaskRef> out = WeightedInterleave.order(in, weights(Map.of("C", 0.25)));
 
         assertEquals(24, out.size(), "nothing lost");
         String first18 = partitions(out.subList(0, 18));
@@ -62,19 +57,19 @@ class WeightedInterleaveTest {
     void eachPartitionKeepsItsOwnOrder() {
         List<TaskRef> in = new ArrayList<>(rows("A", 3));
         in.addAll(rows("B", 3));
-        List<TaskRef> out = WeightedInterleave.order(in, weights(Map.of(), Map.of()));
+        List<TaskRef> out = WeightedInterleave.order(in, weights(Map.of()));
         List<String> aIds = out.stream().filter(r -> r.partitionKey().equals("A")).map(TaskRef::taskId).toList();
         assertEquals(List.of("A-0", "A-1", "A-2"), aIds);
     }
 
-    /** A partition not measured yet is capped at its probe limit; the rest stay for a later poll. */
+    /** A partition not measured yet is pushed as is: nothing is dropped (2026-12-02). */
     @Test
-    void probeLimitCapsAnUnmeasuredPartition() {
+    void anUnmeasuredPartitionIsPushedAsIs() {
         List<TaskRef> in = new ArrayList<>(rows("A", 5));
         in.addAll(rows("NEW", 10));
-        List<TaskRef> out = WeightedInterleave.order(in, weights(Map.of(), Map.of("NEW", 4)));
-        assertEquals(9, out.size());
-        assertEquals(4, out.stream().filter(r -> r.partitionKey().equals("NEW")).count());
+        List<TaskRef> out = WeightedInterleave.order(in, weights(Map.of()));
+        assertEquals(15, out.size());
+        assertEquals(10, out.stream().filter(r -> r.partitionKey().equals("NEW")).count());
     }
 
     /** When one group runs out, the others keep going: no gaps. */
@@ -82,7 +77,7 @@ class WeightedInterleaveTest {
     void workConservingWhenAGroupRunsOut() {
         List<TaskRef> in = new ArrayList<>(rows("A", 2));
         in.addAll(rows("B", 10));
-        List<TaskRef> out = WeightedInterleave.order(in, weights(Map.of(), Map.of()));
+        List<TaskRef> out = WeightedInterleave.order(in, weights(Map.of()));
         assertEquals(12, out.size());
         assertEquals("BBBBBBBB", partitions(out.subList(4, 12)));
     }

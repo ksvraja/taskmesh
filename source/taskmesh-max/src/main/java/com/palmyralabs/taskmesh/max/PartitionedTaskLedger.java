@@ -135,11 +135,6 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
             // Not ours to run while the partition is held: LOST is the engine's silent "skip".
             return ClaimOutcome.LOST;
         }
-        if (caps.atCap(taskRef, partitionWeights)) {
-            // The partition already has its share of this node's workers running: skip, and the
-            // row stays queued for a later poll (2026-12-01).
-            return ClaimOutcome.LOST;
-        }
         int rows = inFlightRepository.claim(taskRef.taskType(), taskRef.taskId(), nodeInfoProvider.nodeId(), now,
                 now.minus(reclaimWindow), now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout),
                 now.plus(leaseDuration));
@@ -356,9 +351,9 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
             return inFlightRepository.findClaimable(nodeInfoProvider.nodeId(), now, now.minus(reservationWindow),
                     now.minus(affinityWindow), now.minus(claimTimeout), PageRequest.of(0, limit));
         }
-        // Running caps: a partition at its cap is left out of the page (one task type is excluded in
-        // the query, the weighted one in practice); the others get at most their remaining room.
-        // Room counts what runs here AND what still waits in the execution queue (2026-12-02).
+        // Shares: a partition at its share of the node's slots is left out of the page (one task type
+        // is excluded in the query, the weighted one in practice); the others get at most their
+        // remaining room. Room counts what runs here AND what still waits in the execution queue.
         RunningCaps.Poll poll = caps.startPoll(inFlightRepository.findRunning(nodeInfoProvider.nodeId()), weights,
                 System.nanoTime());
         Map<String, Set<String>> fullByType = poll.fullByType();
@@ -371,7 +366,7 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
                     now.minus(affinityWindow), now.minus(claimTimeout), PageRequest.of(0, limit));
         }
         List<TaskRef> rows = new ArrayList<>(page.size());
-        boolean trimmed = poll.admit(page, rows);
+        boolean trimmed = poll.admit(page, rows, limit);
         // Capped partitions' older rows crowd the page: look past them, excluding each partition as it
         // fills, up to MAX_REFILLS more queries (2026-12-02: with two capped partitions ahead a single
         // refill left ~17 tasks a poll and the workers idle).
@@ -381,22 +376,57 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
         while (trimmed && more && rows.size() < limit && type != null && refills < RunningCaps.MAX_REFILLS) {
             refills++;
             int want = limit - rows.size();
-            List<TaskRef> next = claimableExcluding(now, type, poll.full(type), want);
-            more = next.size() == want;
-            trimmed = poll.admit(next, rows);
+            Set<String> full = poll.full(type);
+            // The query sorts oldest first, so it returns the rows already taken again: ask for those
+            // plus the ones wanted, or the refill comes back as duplicates and the page stays short.
+            int already = (int) rows.stream()
+                    .filter(r -> !(r.taskType().equals(type) && full.contains(r.partitionKey()))).count();
+            List<TaskRef> next = claimableExcluding(now, type, full, already + want);
+            more = next.size() == already + want;
+            trimmed = poll.admit(next, rows, limit);
         }
+        // The last query came back short: every row outside the full partitions is taken, so the
+        // rows left out by their share fill the rest (work-conserving, 2026-12-02).
+        int overflow = !more && rows.size() < limit ? poll.overflow(rows, limit) : 0;
         caps.handedOut(rows, System.nanoTime());
         if (log.isDebugEnabled()) {
-            log.debug("poll limit {}: occupied {}, full {}, page {}, handed {} after {} refills",
+            log.debug("poll limit {}: occupied {}, full {}, page {}, handed {} after {} refills, {} overflow",
                     limit, poll.occupied(), fullByType, RunningCaps.byPartition(page), RunningCaps.byPartition(rows),
-                    refills);
+                    refills, overflow);
         }
         if (rows.size() <= 1) {
             return rows;
         }
-        // Same rows, reordered (and probe-capped) by partition weight: the engine pushes them into its
-        // FIFO queue in this order, so a slow partition's tasks are fewer and spread out (2026-12-01).
+        // Same rows, reordered by partition weight: the engine pushes them into its FIFO queue in this
+        // order, so a slow partition's tasks are spread out. Nothing is dropped: a partition not
+        // measured yet is pushed as is (2026-12-02).
         return WeightedInterleave.order(rows, weights);
+    }
+
+    /**
+     * Claimable rows of one partition, oldest first — the partitioned poller's dedicated query
+     * (2026-12-03). The same eligibility as {@link #pullPending}; no shares, no interleave: the
+     * partitioned queue enforces its limits when a worker takes a task.
+     */
+    public List<TaskRef> pullPendingInPartition(Instant now, String partitionKey, int limit) {
+        return inFlightRepository.findClaimableInPartition(nodeInfoProvider.nodeId(), now,
+                now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout), partitionKey,
+                PageRequest.of(0, Math.max(1, limit)));
+    }
+
+    /**
+     * Claimable rows outside the given partitions, oldest first (2026-12-03) — the partitioned
+     * poller's query for every other partition, new ones included.
+     */
+    public List<TaskRef> pullPendingExcludingPartitions(Instant now, java.util.Collection<String> excluded,
+                                                         int limit) {
+        PageRequest page = PageRequest.of(0, Math.max(1, limit));
+        return excluded.isEmpty()
+                ? inFlightRepository.findClaimable(nodeInfoProvider.nodeId(), now, now.minus(reservationWindow),
+                        now.minus(affinityWindow), now.minus(claimTimeout), page)
+                : inFlightRepository.findClaimableNotInPartitions(nodeInfoProvider.nodeId(), now,
+                        now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout), excluded,
+                        page);
     }
 
     /**

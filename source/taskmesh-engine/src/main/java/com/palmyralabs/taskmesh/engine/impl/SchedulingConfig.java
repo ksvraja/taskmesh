@@ -115,6 +115,9 @@ public class SchedulingConfig {
     /** Fixed capacity of the execution queue's priorityArray (D25). A constant for now, per that decision. */
     public static final int PRIORITY_QUEUE_CAPACITY = 5;
 
+    /** Threads of the separate priority pool used when an ExecutionLane is installed (2026-12-03). */
+    public static final int PRIORITY_POOL_SIZE = 4;
+
     /** How long execute()'s priority push waits for a priorityArray slot before rejecting (D25). */
     @Builder.Default
     private long priorityOfferTimeoutMillis = 2000;

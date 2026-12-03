@@ -22,7 +22,11 @@ import com.palmyralabs.taskmesh.api.TaskRef;
 import com.palmyralabs.taskmesh.max.repository.TmInFlightRepository;
 import com.palmyralabs.taskmesh.max.repository.TmTaskRepository;
 
-/** Running caps per partition (2026-12-01): a slow partition cannot fill the pool with work already in flight. */
+/**
+ * Shares per partition (2026-12-01, shares and overflow 2026-12-02): a slow partition cannot fill
+ * the node's slots with work already in flight while other partitions have work; with no other
+ * work left, it takes the rest (work-conserving).
+ */
 @DataJpaTest
 class PartitionedTaskLedgerRunningCapTest {
 
@@ -48,8 +52,12 @@ class PartitionedTaskLedgerRunningCapTest {
             ledger.enqueue(new TaskRef("T", "SLOW-" + i, "SLOW"));
             ledger.enqueue(new TaskRef("T", "FAST-" + i, "FAST"));
         }
+        for (int i = 10; i < 50; i++) {
+            ledger.enqueue(new TaskRef("T", "FAST-" + i, "FAST"));
+        }
         promoter.promote("T", Instant.now(), 100);
-        // SLOW may have 2 running; FAST is not capped.
+        // SLOW's share is 2 slots; FAST has no limit. FAST has more rows than a page of 20, so the
+        // share is never relaxed by the overflow in these tests unless one says so.
         ledger.setPartitionWeights(new PartitionWeights() {
             @Override
             public int maxRunning(String taskType, String partitionKey) {
@@ -87,7 +95,7 @@ class PartitionedTaskLedgerRunningCapTest {
 
         List<TaskRef> page = ledger.pullPending(Instant.now(), 16).stream()
                 .filter(r -> r.taskType().equals("C")).toList();
-        assertEquals(2, count(page, "CROWD"), "cap 2: room for 2");
+        assertEquals(2, count(page, "CROWD"), "share 2: room for 2");
         assertEquals(10, count(page, "OTHER"), "the rest of the page fills from the other partition");
     }
 
@@ -180,52 +188,60 @@ class PartitionedTaskLedgerRunningCapTest {
      */
     @Test
     void tasksWaitingInTheQueueUseUpTheRoom() {
-        List<TaskRef> first = ledger.pullPending(Instant.now(), 100);
+        List<TaskRef> first = ledger.pullPending(Instant.now(), 20);
         assertEquals(2, count(first, "SLOW"));
-        List<TaskRef> second = ledger.pullPending(Instant.now(), 100);
+        List<TaskRef> second = ledger.pullPending(Instant.now(), 20);
         assertEquals(0, count(second, "SLOW"), "2 waiting = cap 2: SLOW is full and left out of the page");
         List<TaskRef> slow = first.stream().filter(r -> r.partitionKey().equals("SLOW")).toList();
         ledger.claim(slow.get(0));
         ledger.release(slow.get(0), ReleaseRequest.completed());
-        List<TaskRef> third = ledger.pullPending(Instant.now(), 100);
+        List<TaskRef> third = ledger.pullPending(Instant.now(), 20);
         assertEquals(1, third.stream().filter(r -> r.partitionKey().equals("SLOW") && !first.contains(r)).count(),
                 "one picked up and done, one still waiting: room for one new");
     }
 
     @Test
     void aPollHandsOutNoMoreThanThePartitionsRoom() {
+        List<TaskRef> page = ledger.pullPending(Instant.now(), 20);
+        assertEquals(2, count(page, "SLOW"), "share 2, none running: room for 2");
+        assertEquals(18, count(page, "FAST"), "no limit: the rest of the page");
+    }
+
+    /** Work-conserving (2026-12-02): FAST runs out, so SLOW's rows beyond its share fill the page. */
+    @Test
+    void whenTheOthersRunOutTheRowsBeyondAShareFillThePage() {
         List<TaskRef> page = ledger.pullPending(Instant.now(), 100);
-        assertEquals(2, count(page, "SLOW"), "cap 2, none running: room for 2");
-        assertEquals(10, count(page, "FAST"), "uncapped: all of it");
+        assertEquals(50, count(page, "FAST"));
+        assertEquals(10, count(page, "SLOW"), "nothing else left: all of SLOW, not just its share");
     }
 
     @Test
-    void aPartitionAtItsCapIsLeftOutAndAClaimBeyondItIsSkipped() {
-        List<TaskRef> page = ledger.pullPending(Instant.now(), 100);
+    void aPartitionAtItsShareIsLeftOutButAClaimIsNeverRefused() {
+        List<TaskRef> page = ledger.pullPending(Instant.now(), 20);
         List<TaskRef> slow = page.stream().filter(r -> r.partitionKey().equals("SLOW")).toList();
         assertEquals(ClaimOutcome.WON, ledger.claim(slow.get(0)));
         assertEquals(ClaimOutcome.WON, ledger.claim(slow.get(1)));
 
-        List<TaskRef> next = ledger.pullPending(Instant.now(), 100);
-        assertEquals(0, count(next, "SLOW"), "at its cap: not in the page at all");
-        assertEquals(10, count(next, "FAST"));
+        List<TaskRef> next = ledger.pullPending(Instant.now(), 20);
+        assertEquals(0, count(next, "SLOW"), "at its share: not in the page at all");
+        assertEquals(20, count(next, "FAST"));
 
         TaskRef third = new TaskRef("T", "SLOW-9", "SLOW");
         TaskRef anyThird = slow.contains(third) ? new TaskRef("T", "SLOW-8", "SLOW") : third;
-        assertEquals(ClaimOutcome.LOST, ledger.claim(anyThird), "a claim beyond the cap is skipped");
+        assertEquals(ClaimOutcome.WON, ledger.claim(anyThird), "a row once handed out runs: no cap at claim");
     }
 
     @Test
     void releasingOneGivesTheRoomBack() {
-        List<TaskRef> page = ledger.pullPending(Instant.now(), 100);
+        List<TaskRef> page = ledger.pullPending(Instant.now(), 20);
         List<TaskRef> slow = page.stream().filter(r -> r.partitionKey().equals("SLOW")).toList();
         ledger.claim(slow.get(0));
         ledger.claim(slow.get(1));
         ledger.release(slow.get(0), ReleaseRequest.completed());
 
-        List<TaskRef> next = ledger.pullPending(Instant.now(), 100);
+        List<TaskRef> next = ledger.pullPending(Instant.now(), 20);
         assertEquals(1, count(next.stream().filter(r -> !r.equals(slow.get(1))).toList(), "SLOW"),
-                "one running, cap 2: room for one more (the running one aside)");
+                "one running, share 2: room for one more (the running one aside)");
     }
 
     /**
@@ -259,6 +275,6 @@ class PartitionedTaskLedgerRunningCapTest {
     void withoutWeightsNothingIsCapped() {
         ledger.setPartitionWeights(null);
         List<TaskRef> page = ledger.pullPending(Instant.now(), 100);
-        assertEquals(Map.of("SLOW", 10L, "FAST", 10L), Map.of("SLOW", count(page, "SLOW"), "FAST", count(page, "FAST")));
+        assertEquals(Map.of("SLOW", 10L, "FAST", 50L), Map.of("SLOW", count(page, "SLOW"), "FAST", count(page, "FAST")));
     }
 }

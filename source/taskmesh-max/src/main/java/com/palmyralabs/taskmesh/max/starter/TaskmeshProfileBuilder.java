@@ -255,7 +255,10 @@ public final class TaskmeshProfileBuilder {
         HistoryWriter resolvedHistoryWriter = historyWriterOverride != null ? historyWriterOverride
                 : ProfileFactories.historyWriter(profile, historyEventRepository, attemptHistoryRepository);
 
+        com.palmyralabs.taskmesh.max.lane.PartitionedLane lane =
+                ProfileFactories.executionLane(properties, resolvedClaimStrategy, resolvedNodeInfoProvider);
         TaskMeshEngine engine = TaskMeshEngine.builder()
+                .executionLane(lane)
                 .transactionRunner(new SpringTransactionRunner(transactionTemplate))
                 .nodeInfoProvider(resolvedNodeInfoProvider)
                 .processors(processors)
@@ -272,6 +275,9 @@ public final class TaskmeshProfileBuilder {
                 .payloadProviderFactory(payloadProviderFactory)
                 .schedulingConfig(ProfileFactories.schedulingConfig(properties))
                 .build();
+        if (lane != null) {
+            lane.bindPool(engine::currentPoolSize, engine::adjustPoolSize);
+        }
         engine.start();
         return engine;
     }

@@ -32,6 +32,7 @@ import com.palmyralabs.taskmesh.api.TransactionRunner;
 import com.palmyralabs.taskmesh.api.TerminalOutcome;
 import com.palmyralabs.taskmesh.api.TerminalDisposition;
 import com.palmyralabs.taskmesh.api.TimeoutPolicy;
+import com.palmyralabs.taskmesh.engine.ExecutionLane;
 import com.palmyralabs.taskmesh.engine.TaskMeshEngine;
 import com.palmyralabs.taskmesh.exception.TaskInterruptedException;
 
@@ -42,6 +43,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -90,6 +92,14 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
 
     private final FifoPriorityQueueImpl executionQueue;
     private final ThreadPoolExecutor workerPool;
+    /**
+     * A tier's replacement for {@link #executionQueue} and the built-in poller (2026-12-03); null
+     * means the built-in FIFO path. With a lane, priority work runs on {@link #priorityPool}.
+     */
+    private final ExecutionLane lane;
+    /** Priority work when a lane is installed: its own small pool, never entering the lane. */
+    private final ThreadPoolExecutor priorityPool;
+    private final LinkedBlockingQueue<Runnable> priorityQueue;
     private final InFlightSet inFlightSet = new InFlightSet();
     private final ScheduledExecutorService pollerScheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
         Thread thread = new Thread(runnable, "taskmesh-poller");
@@ -122,6 +132,21 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
                                MetricsReporter metricsReporter, TimeoutPolicy timeoutPolicy,
                                PayloadProviderFactory payloadProviderFactory, SchedulingConfig schedulingConfig,
                                TransactionRunner transactionRunner) {
+        this(nodeInfoProvider, processorRegistry, taskTypes, claimStrategy, heartbeatStrategy, taskLedger,
+                backlogPromoter, failureClassifier, pauseController, historyWriter, auditEventSink, incidentStore,
+                metricsReporter, timeoutPolicy, payloadProviderFactory, schedulingConfig, transactionRunner, null);
+    }
+
+    /** As above, with a tier's {@link ExecutionLane} in place of the built-in queue and poller (may be null). */
+    public TaskMeshEngineImpl(NodeInfoProvider nodeInfoProvider, ProcessorRegistry processorRegistry,
+                               List<String> taskTypes, ClaimStrategy claimStrategy, HeartbeatStrategy heartbeatStrategy,
+                               TaskLedger taskLedger, BacklogPromoter backlogPromoter, FailureClassifier failureClassifier,
+                               PauseController pauseController,
+                               HistoryWriter historyWriter, AuditEventSink auditEventSink, IncidentStore incidentStore,
+                               MetricsReporter metricsReporter, TimeoutPolicy timeoutPolicy,
+                               PayloadProviderFactory payloadProviderFactory, SchedulingConfig schedulingConfig,
+                               TransactionRunner transactionRunner, ExecutionLane lane) {
+        this.lane = lane;
         this.nodeInfoProvider = nodeInfoProvider;
         this.processorRegistry = processorRegistry;
         this.taskTypes = taskTypes;
@@ -144,6 +169,31 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
         this.executionQueue = new FifoPriorityQueueImpl(SchedulingConfig.PRIORITY_QUEUE_CAPACITY, regularCapacity);
         this.pollCadence = new PollCadence(schedulingConfig, regularCapacity, nodeInfoProvider.nodeId());
         this.workerPool = buildWorkerPool();
+        if (lane != null) {
+            this.priorityQueue = new LinkedBlockingQueue<>(SchedulingConfig.PRIORITY_QUEUE_CAPACITY);
+            this.priorityPool = buildPriorityPool(priorityQueue);
+        } else {
+            this.priorityQueue = null;
+            this.priorityPool = null;
+        }
+    }
+
+    /**
+     * With a lane, priority work gets its own fixed pool of {@link SchedulingConfig#PRIORITY_POOL_SIZE}
+     * threads (2026-12-03), so it neither waits behind the lane's routing nor counts against it.
+     */
+    private ThreadPoolExecutor buildPriorityPool(LinkedBlockingQueue<Runnable> queue) {
+        AtomicInteger threadCount = new AtomicInteger();
+        int size = SchedulingConfig.PRIORITY_POOL_SIZE;
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(size, size, 60L, TimeUnit.SECONDS, queue,
+                runnable -> {
+                    Thread thread = new Thread(runnable,
+                            "taskmesh-" + nodeInfoProvider.nodeId() + "-priority-" + threadCount.incrementAndGet());
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        executor.prestartAllCoreThreads();   // pushes go straight into the queue, as for the main pool
+        return executor;
     }
 
     private ThreadPoolExecutor buildWorkerPool() {
@@ -155,7 +205,7 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
         // [1, ceiling], the same bound adjustPoolSize applies at runtime.
         int initial = configuredInitial <= 0 ? ceiling : Math.max(1, Math.min(configuredInitial, ceiling));
         ThreadPoolExecutor executor = new ThreadPoolExecutor(
-                initial, ceiling, 60L, TimeUnit.SECONDS, executionQueue,
+                initial, ceiling, 60L, TimeUnit.SECONDS, lane != null ? lane.workQueue() : executionQueue,
                 runnable -> {
                     Thread thread = new Thread(runnable,
                             "taskmesh-" + nodeInfoProvider.nodeId() + "-worker-" + threadCount.incrementAndGet());
@@ -180,7 +230,9 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
         log.info("taskmesh engine starting, nodeId={}, clusterPaused={}",
                 nodeInfoProvider.nodeId(), pauseController.isPauseRequested());
         long intervalMillis = TimeUnit.SECONDS.toMillis(schedulingConfig.getQueryIntervalSeconds());
-        if (schedulingConfig.isAdaptivePolling()) {
+        if (lane != null) {
+            pollerScheduler.schedule(this::lanePollCycle, 0, TimeUnit.MILLISECONDS);
+        } else if (schedulingConfig.isAdaptivePolling()) {
             // Self-rescheduling rather than scheduleWithFixedDelay, which cannot vary its delay.
             pollCadence.reset(queueConsumed.get(), System.nanoTime());
             pollerScheduler.schedule(this::adaptivePollCycle, 0, TimeUnit.MILLISECONDS);
@@ -199,6 +251,13 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
         status.set(Status.DRAINING);
         pollerScheduler.shutdownNow();
         backlogScheduler.shutdownNow();
+        if (lane != null) {
+            // Queued, unclaimed work is dropped rather than run: its rows stay claimable in the
+            // store. Without this, a lane that holds work no worker may take (a partition at its
+            // limit) would keep its workers waiting until the shutdown wait expires.
+            lane.clear(inFlightSet::remove);
+            priorityPool.shutdown();
+        }
         workerPool.shutdown();
         try {
             // Running tasks yield at their next checkpoint; the wait covers one blocked call.
@@ -252,12 +311,12 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
 
     @Override
     public int queuedTaskCount() {
-        return executionQueue.size();
+        return lane != null ? lane.workQueue().size() + priorityQueue.size() : executionQueue.size();
     }
 
     @Override
     public int activeTaskCount() {
-        return workerPool.getActiveCount();
+        return workerPool.getActiveCount() + (priorityPool != null ? priorityPool.getActiveCount() : 0);
     }
 
     /** Operator-triggered pause — the one case AuditEventSink is written to (never for routine transitions). */
@@ -283,11 +342,17 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
                 performedBy, "Task manually requeued for rerun", Instant.now()));
         // Best-effort immediate pickup on this node (same fast-path as execute()); the poller is the safety net.
         if (inFlightSet.add(taskRef)) {
-            boolean pushed = executionQueue.offerRegular(dispatchTask(taskRef));
+            boolean pushed = offerRegular(taskRef);
             if (!pushed) {
                 inFlightSet.remove(taskRef);
             }
         }
+    }
+
+    /** The regular push of every producer: the lane when one is installed, else the FIFO regular lane. */
+    private boolean offerRegular(TaskRef taskRef) {
+        return lane != null ? lane.offer(taskRef, dispatchTask(taskRef))
+                : executionQueue.offerRegular(dispatchTask(taskRef));
     }
 
     @Override
@@ -308,13 +373,13 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
     @Override
     public void enqueue(TaskRef taskRef) {
         persist(taskRef);
-        if (executionQueue.isRegularHalfFull()) {
+        if (lane != null ? !lane.acceptsDirectPush() : executionQueue.isRegularHalfFull()) {
             return;
         }
         if (!inFlightSet.add(taskRef)) {
             return;
         }
-        boolean pushed = executionQueue.offerRegular(dispatchTask(taskRef));
+        boolean pushed = offerRegular(taskRef);
         if (!pushed) {
             inFlightSet.remove(taskRef);
         }
@@ -393,8 +458,11 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
         }
         boolean pushed;
         try {
-            pushed = executionQueue.offerPriority(dispatchTask(taskRef),
-                    schedulingConfig.getPriorityOfferTimeoutMillis(), TimeUnit.MILLISECONDS);
+            pushed = lane != null
+                    ? priorityQueue.offer(dispatchTask(taskRef),
+                            schedulingConfig.getPriorityOfferTimeoutMillis(), TimeUnit.MILLISECONDS)
+                    : executionQueue.offerPriority(dispatchTask(taskRef),
+                            schedulingConfig.getPriorityOfferTimeoutMillis(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             pushed = false;
@@ -478,6 +546,44 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
         } catch (RejectedExecutionException stopping) {
             // stop() shut the scheduler between the check above and this submit — nothing to do.
         }
+    }
+
+    /**
+     * One lane poll cycle (2026-12-03), then re-arms itself at the delay the lane asks for. The lane
+     * decides what to fetch and how to route it; the engine keeps the pause check, the task-type
+     * filter and the in-flight dedup, exactly as for its own poller.
+     */
+    private void lanePollCycle() {
+        long[] delay = { schedulingConfig.getQueryIntervalSeconds() * 1000L };
+        guarded("poller", () -> {
+            if (pauseController.isPauseRequested()) {
+                return;
+            }
+            delay[0] = lane.poll(Instant.now(), this::submitToLane);
+        }).run();
+        if (shutdownRequested) {
+            return;
+        }
+        try {
+            pollerScheduler.schedule(this::lanePollCycle, Math.max(1, delay[0]), TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException stopping) {
+            // stop() shut the scheduler between the check above and this submit — nothing to do.
+        }
+    }
+
+    /** The lane's submit callback: registered types only, deduplicated, then into the lane. */
+    private boolean submitToLane(TaskRef taskRef) {
+        if (!processorRegistry.isRegistered(taskRef.taskType())) {
+            return false;
+        }
+        if (!inFlightSet.add(taskRef)) {
+            return false;
+        }
+        boolean pushed = lane.offer(taskRef, dispatchTask(taskRef));
+        if (!pushed) {
+            inFlightSet.remove(taskRef);
+        }
+        return pushed;
     }
 
     /** Periodic hot-row promotion — a no-op call for NoopBacklogPromoter, real work for a throttling implementation. */

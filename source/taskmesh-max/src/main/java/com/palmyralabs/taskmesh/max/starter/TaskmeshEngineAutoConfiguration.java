@@ -237,6 +237,19 @@ public class TaskmeshEngineAutoConfiguration {
         return new DefaultFailureClassifier();
     }
 
+    /**
+     * The partitioned lane (2026-12-03), only with {@code taskmesh.queue-mode: PARTITIONED}. Also the
+     * consumer's {@link com.palmyralabs.taskmesh.max.lane.PartitionAllotments}: inject that type to
+     * steer allotments and the pool each measurement cycle.
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    @ConditionalOnProperty(prefix = "taskmesh", name = "queue-mode", havingValue = "PARTITIONED")
+    public com.palmyralabs.taskmesh.max.lane.PartitionedLane partitionedLane(TaskmeshProperties properties,
+            @Qualifier("claimStrategy") ClaimStrategy claimStrategy, NodeInfoProvider nodeInfoProvider) {
+        return ProfileFactories.executionLane(properties, claimStrategy, nodeInfoProvider);
+    }
+
     @Bean(destroyMethod = "stop")
     @ConditionalOnMissingBean
     public TaskMeshEngine taskMeshEngine(TaskmeshProperties properties, NodeInfoProvider nodeInfoProvider,
@@ -245,8 +258,11 @@ public class TaskmeshEngineAutoConfiguration {
             HeartbeatStrategy heartbeatStrategy, PauseController pauseController, HistoryWriter historyWriter,
             AuditEventSink auditEventSink, IncidentStore incidentStore, MetricsReporter metricsReporter,
             PayloadProviderFactory payloadProviderFactory, FailureClassifier failureClassifier,
-            @Qualifier("taskmeshTransactionTemplate") TransactionTemplate transactionTemplate) {
+            @Qualifier("taskmeshTransactionTemplate") TransactionTemplate transactionTemplate,
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.max.lane.PartitionedLane> laneProvider) {
+        com.palmyralabs.taskmesh.max.lane.PartitionedLane lane = laneProvider.getIfAvailable();
         TaskMeshEngine engine = TaskMeshEngine.builder()
+                .executionLane(lane)
                 .transactionRunner(new SpringTransactionRunner(transactionTemplate))
                 .nodeInfoProvider(nodeInfoProvider)
                 .processors(processors)
@@ -263,6 +279,9 @@ public class TaskmeshEngineAutoConfiguration {
                 .payloadProviderFactory(payloadProviderFactory)
                 .schedulingConfig(ProfileFactories.schedulingConfig(properties))
                 .build();
+        if (lane != null) {
+            lane.bindPool(engine::currentPoolSize, engine::adjustPoolSize);
+        }
         if (properties.isEnabled()) {
             engine.start();
         } else {

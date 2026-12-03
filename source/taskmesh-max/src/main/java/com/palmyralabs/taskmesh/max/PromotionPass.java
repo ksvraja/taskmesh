@@ -71,7 +71,7 @@ final class PromotionPass {
             }
             List<TmTaskEntity> kept = keepUpTo(rows, want, p -> targets.room(p));
             excludedAny |= kept.size() < rows.size();
-            int won = write(taskType, kept, now.plus(chunkNo++, ChronoUnit.MICROS), targets, recount);
+            int won = write(taskType, kept, marker(now, chunkNo++), weights, targets, recount);
             total += won;
             if (log.isDebugEnabled()) {
                 log.debug("promotion run {}: want {}, excluded {}, selected {}, kept {}, won {}, counted {}",
@@ -86,7 +86,7 @@ final class PromotionPass {
             // Targets lifted, holds kept: a paused partition is never promoted.
             List<TmTaskEntity> rows = select(taskType, targets.held(), room);
             List<TmTaskEntity> kept = byWeight(rows, room, weights);
-            total += write(taskType, kept, now.plus(chunkNo, ChronoUnit.MICROS), targets, recount);
+            total += write(taskType, kept, marker(now, chunkNo), weights, targets, recount);
             log.debug("promotion run 7: room {}, selected {}, kept {}", room, byPartition(rows), byPartition(kept));
         }
         return total;
@@ -105,11 +105,27 @@ final class PromotionPass {
         return rows == null ? List.of() : rows;
     }
 
-    private int write(String taskType, List<TmTaskEntity> rows, Instant marker, PromotionTargets targets,
-                      Supplier<Map<String, Long>> recount) {
-        if (rows.isEmpty()) {
+    /**
+     * Each chunk's marker ({@code promoted_at} and {@code next_retry_at}), a chunk's width apart: its
+     * rows' {@code created_at} run {@code marker + 0 .. marker + 511} microseconds, so chunks never
+     * overlap in the poller's {@code ORDER BY next_retry_at, created_at}.
+     */
+    static Instant marker(Instant now, int chunkNo) {
+        return now.plus((long) chunkNo * COMMIT_CHUNK, ChronoUnit.MICROS);
+    }
+
+    /**
+     * Writes one chunk laid out by partition weight (2026-12-02): the rows are interleaved like the
+     * poller's page and inserted with {@code created_at} in that order, so the poller's oldest-first
+     * page already holds every partition in proportion instead of one partition's block.
+     */
+    private int write(String taskType, List<TmTaskEntity> selected, Instant marker, PartitionWeights weights,
+                      PromotionTargets targets, Supplier<Map<String, Long>> recount) {
+        if (selected.isEmpty()) {
             return 0;
         }
+        List<TmTaskEntity> rows = WeightedInterleave.order(selected, TmTaskEntity::getTaskType,
+                TmTaskEntity::getPartitionKey, weights);
         Integer result = tx.execute(status -> writer.write(taskType, rows, marker));
         int won = result == null ? 0 : result;
         if (won == rows.size()) {

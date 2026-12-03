@@ -276,6 +276,17 @@ public interface TaskMeshEngine {
             return this;
         }
 
+        /**
+         * Optional. Replaces the built-in FIFO queue and poller with a tier's own (2026-12-03) — see
+         * {@link ExecutionLane}. Null (the default) keeps the built-in ones.
+         */
+        public Builder executionLane(ExecutionLane executionLane) {
+            this.executionLane = executionLane;
+            return this;
+        }
+
+        private ExecutionLane executionLane;
+
         public TaskMeshEngine build() {
             Objects.requireNonNull(claimStrategy, "claimStrategy is required");
             Objects.requireNonNull(heartbeatStrategy, "heartbeatStrategy is required");
@@ -298,7 +309,8 @@ public interface TaskMeshEngine {
             }
             return new TaskMeshEngineImpl(nodeInfoProvider, processorRegistry, taskTypes, claimStrategy, heartbeatStrategy,
                     taskLedger, backlogPromoter, failureClassifier, pauseController, historyWriter, auditEventSink, incidentStore,
-                    metricsReporter, timeoutPolicy, payloadProviderFactory, schedulingConfig, transactionRunner);
+                    metricsReporter, timeoutPolicy, payloadProviderFactory, schedulingConfig, transactionRunner,
+                    executionLane);
         }
     }
 }

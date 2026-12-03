@@ -179,6 +179,22 @@ final class ProfileFactories {
                 .build();
     }
 
+    /**
+     * The partitioned lane when {@code taskmesh.queue-mode} is {@code PARTITIONED} (2026-12-03), else
+     * null (the engine's own FIFO queue). Built on the same ledger instance the engine claims through.
+     */
+    static com.palmyralabs.taskmesh.max.lane.PartitionedLane executionLane(TaskmeshProperties properties,
+            ClaimStrategy claimStrategy, NodeInfoProvider nodeInfoProvider) {
+        if (properties.getQueueMode() != com.palmyralabs.taskmesh.starter.QueueMode.PARTITIONED) {
+            return null;
+        }
+        long pollMax = properties.getPollMaxMillis() > 0 ? properties.getPollMaxMillis()
+                : properties.getQueryIntervalSeconds() * 1000L;
+        return new com.palmyralabs.taskmesh.max.lane.PartitionedLane((PartitionedTaskLedger) claimStrategy,
+                properties.getQueueCapacity(), properties.getWorkerPoolSize(), properties.getPollMinMillis(),
+                pollMax, properties.getPartition().getMinAllotment(), nodeInfoProvider.nodeId());
+    }
+
     /** The throttled promoter's fixed tick: it counts tm_in_flight this often and promotes below low. */
     static final int THROTTLED_TICK_SECONDS = 2;
 

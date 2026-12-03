@@ -5,7 +5,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
@@ -15,13 +14,14 @@ import com.palmyralabs.taskmesh.api.PartitionWeights;
 import com.palmyralabs.taskmesh.api.TaskRef;
 
 /**
- * Running caps per partition on this node (2026-12-01, reworked 2026-12-02): how full each
+ * Each partition's share of this node's slots (2026-12-01, reworked 2026-12-02): how full each
  * partition is, and which rows of a poll page fit.
  *
  * <p><b>Occupancy</b> = running here (claimed by this process) + waiting in the execution queue
- * (handed out by an earlier poll, not yet claimed) + handed out in this poll. Counting the queue
- * keeps a poll from handing a partition its room again while earlier tasks still wait — those
- * would only reach the cap at claim time and waste a worker.
+ * (handed out by an earlier poll, not yet claimed) + handed out in this poll. The limit it is held
+ * to is the consumer's {@link PartitionWeights#maxRunning} — since 2026-12-02 a <b>share</b> of the
+ * node's slots (running and queued) by weight, not an absolute cap — and the poll fills up to it.
+ * Nothing is enforced at claim time: a row once handed out runs.
  *
  * <p>Held in memory only: claims and hand-outs both pass through the ledger.
  */
@@ -59,24 +59,6 @@ final class RunningCaps {
         running.remove(task);
     }
 
-    /** At or over its cap counting running tasks only: a claim beyond it is skipped. */
-    boolean atCap(TaskRef task, PartitionWeights weights) {
-        if (weights == PartitionWeights.NONE) {
-            return false;
-        }
-        int cap = weights.maxRunning(task.taskType(), task.partitionKey());
-        if (cap == Integer.MAX_VALUE) {
-            return false;
-        }
-        int n = 0;
-        for (TaskRef r : running) {
-            if (r.taskType().equals(task.taskType()) && Objects.equals(r.partitionKey(), task.partitionKey())) {
-                n++;
-            }
-        }
-        return n >= cap;
-    }
-
     // ---- poll side
 
     /**
@@ -107,6 +89,8 @@ final class RunningCaps {
 
         private final Map<String, Integer> occupied;
         private final Map<String, Integer> handed = new HashMap<>();
+        /** Candidates left out by their partition's share, in page order: the overflow's pool. */
+        private final List<TaskRef> left = new java.util.ArrayList<>();
         private final PartitionWeights weights;
 
         private Poll(Map<String, Integer> occupied, PartitionWeights weights) {
@@ -157,12 +141,16 @@ final class RunningCaps {
         /**
          * Adds the candidates that fit to {@code rows}: uncapped partitions, rows already running or
          * waiting here (they use no room — the engine skips them), and capped partitions up to their
-         * remaining room. Returns whether any candidate was left out.
+         * remaining room, never past {@code limit} rows. Returns whether any candidate was left out
+         * by its share.
          */
-        boolean admit(List<TaskRef> candidates, List<TaskRef> rows) {
+        boolean admit(List<TaskRef> candidates, List<TaskRef> rows, int limit) {
             Set<TaskRef> seen = new HashSet<>(rows);
             boolean trimmed = false;
             for (TaskRef r : candidates) {
+                if (rows.size() >= limit) {
+                    break;
+                }
                 if (!seen.add(r)) {
                     continue;
                 }
@@ -177,9 +165,31 @@ final class RunningCaps {
                     handed.merge(key, 1, Integer::sum);
                 } else {
                     trimmed = true;
+                    left.add(r);
                 }
             }
             return trimmed;
+        }
+
+        /**
+         * Work-conserving (2026-12-02): when nothing else is left to claim, the rows left out by their
+         * share fill the rest of the page rather than leaving workers idle. A share protects the
+         * other partitions' threads; with no other work there is nothing to protect.
+         */
+        int overflow(List<TaskRef> rows, int limit) {
+            Set<TaskRef> seen = new HashSet<>(rows);
+            int added = 0;
+            for (TaskRef r : left) {
+                if (rows.size() >= limit) {
+                    break;
+                }
+                if (seen.add(r)) {
+                    rows.add(r);
+                    handed.merge(key(r.taskType(), r.partitionKey()), 1, Integer::sum);
+                    added++;
+                }
+            }
+            return added;
         }
 
         Map<String, Integer> occupied() {
