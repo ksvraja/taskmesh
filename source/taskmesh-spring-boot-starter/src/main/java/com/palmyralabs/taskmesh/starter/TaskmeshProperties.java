@@ -155,6 +155,13 @@ public class TaskmeshProperties {
 
         /** Growth below the target: {@code round(growthGain × (T − L) / T)} threads per cycle. */
         private double growthGain = 10;
+
+        /**
+         * Memory per partition between R and D (2026-12-03): weight of the newest estimate of the
+         * allotment that would hit the target; the allotment moves once it is a whole thread away.
+         * 0 = no memory (the step is decided from this cycle's signal alone).
+         */
+        private double stepHistoryWeight = 0.3;
     }
 
     /**

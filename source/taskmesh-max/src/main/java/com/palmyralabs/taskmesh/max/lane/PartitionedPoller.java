@@ -24,10 +24,12 @@ import lombok.extern.slf4j.Slf4j;
  *     smoothed. Sampled only while the partition had threads on it, so an empty or starved
  *     partition does not read as slow. Unmeasured: one task per {@code coldTaskSeconds}.</li>
  * <li><b>Want</b>: what each partition should hold — {@code rate x allotment x horizon} — minus what
- *     it holds. If together they want more than the queue's free room, every want is scaled down
- *     in proportion, so the room is shared by drain, never taken oldest-first by one partition.</li>
- * <li><b>Dedicated queries</b>: the {@value #DEDICATED_QUERIES} partitions wanting most get a query
- *     of their own. Each asks for {@code held + want} rows, because the oldest rows it returns are the
+ *     it holds. If together they want more than the queue's free room less the discovery reserve,
+ *     every want is scaled down in proportion, so the room is shared by drain, never taken
+ *     oldest-first by one partition. The reserve (the cold want, at most a quarter of the queue)
+ *     is left to the shared query, so a new partition is found while known ones are busy.</li>
+ * <li><b>Dedicated queries</b>: the {@value #DEDICATED_QUERIES} emptiest partitions that want rows
+ *     (fewest seconds of work queued, then the largest want) get a query of their own. Each asks for {@code held + want} rows, because the oldest rows it returns are the
  *     ones this node already holds (queued or running) — asking for {@code want} alone would return
  *     only those. A partition whose query comes back short has nothing more: it is left to the
  *     shared query for {@value #EXHAUSTED_SECONDS} s.</li>
@@ -112,14 +114,23 @@ final class PartitionedPoller {
             return nextDelay(0);
         }
 
-        Map<String, Integer> want = wants(parts, globalRoom);
+        // Known partitions never fill the whole room: the last discoveryReserve() rows are left to
+        // the shared query, the only one that finds a partition this node has not seen yet. Without
+        // it, busy partitions wanting more than the room took it all through their dedicated queries
+        // and a new partition waited until they wound down (bench, 2026-12-03: 120 s).
+        int knownRoom = Math.max(0, globalRoom - discoveryReserve());
+        Map<String, Integer> want = wants(parts, knownRoom);
         Map<String, PartitionSnapshot> byKey = new HashMap<>();
         parts.forEach(p -> byKey.put(p.partitionKey(), p));
 
+        // Emptiest first: the fewest seconds of work queued, then the largest want. Ranked by want
+        // alone, the big partitions always took the four queries and a smaller one, left to the
+        // shared query behind their older rows, sat empty for 75 s (bench, 10 Divisions, 2026-12-03).
         List<String> dedicated = new ArrayList<>();
         want.entrySet().stream()
                 .filter(e -> e.getValue() > 0 && rate(e.getKey()).exhaustedUntilNanos - nanoTime <= 0)
-                .sorted(Map.Entry.<String, Integer>comparingByValue(Comparator.reverseOrder()))
+                .sorted(Comparator.<Map.Entry<String, Integer>>comparingDouble(e -> queuedSeconds(byKey.get(e.getKey())))
+                        .thenComparing(Map.Entry.<String, Integer>comparingByValue(Comparator.reverseOrder())))
                 .limit(DEDICATED_QUERIES)
                 .forEach(e -> dedicated.add(e.getKey()));
 
@@ -127,12 +138,12 @@ final class PartitionedPoller {
         int queries = 0;
         Map<String, Integer> received = new HashMap<>();
         for (String key : dedicated) {
-            if (accepted >= globalRoom) {
+            if (accepted >= knownRoom) {
                 break;
             }
             PartitionSnapshot p = byKey.get(key);
             int held = p.queued() + p.active();
-            int limit = held + Math.min(want.get(key), globalRoom - accepted);
+            int limit = held + Math.min(want.get(key), knownRoom - accepted);
             List<TaskRef> rows = source.inPartition(now, key, limit);
             queries++;
             int got = submitAll(rows, submit, received);
@@ -195,6 +206,16 @@ final class PartitionedPoller {
             return coldWant();
         }
         return p.queued() + p.active() + Math.max(want.getOrDefault(key, 0), 0);
+    }
+
+    /** Seconds of work a partition has queued at its allotment's drain. */
+    private double queuedSeconds(PartitionSnapshot p) {
+        return p.queued() / (perThreadRate(p.partitionKey()) * Math.max(1, p.allotment()));
+    }
+
+    /** Room kept for the shared query: the cold want, at most a quarter of the queue. */
+    int discoveryReserve() {
+        return Math.min(coldWant(), queue.depth() / 4);
     }
 
     /** What a partition never seen before is given: the cold rate at the initial allotment, over the horizon. */

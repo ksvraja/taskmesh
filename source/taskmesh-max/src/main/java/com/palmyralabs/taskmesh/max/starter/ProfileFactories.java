@@ -194,9 +194,12 @@ final class ProfileFactories {
         var lane = new com.palmyralabs.taskmesh.max.lane.PartitionedLane((PartitionedTaskLedger) claimStrategy,
                 properties.getQueueCapacity(), properties.getWorkerPoolSize(), properties.getPollMinMillis(),
                 pollMax, partition.getMinAllotment(), partition.getInitialAllotment(), nodeInfoProvider.nodeId());
-        lane.setStepPolicy(new com.palmyralabs.taskmesh.max.lane.TargetStepPolicy(partition.getTargetFraction(),
+        var target = new com.palmyralabs.taskmesh.max.lane.TargetStepPolicy(partition.getTargetFraction(),
                 partition.getDeadBand(), com.palmyralabs.taskmesh.max.lane.AllotmentGrowth.gap(partition.getGrowthGain()),
-                com.palmyralabs.taskmesh.max.lane.AllotmentReduction.ratio()));
+                com.palmyralabs.taskmesh.max.lane.AllotmentReduction.ratio());
+        lane.setStepPolicy(partition.getStepHistoryWeight() > 0
+                ? new com.palmyralabs.taskmesh.max.lane.SmoothedStepPolicy(target, partition.getStepHistoryWeight())
+                : target);
         return lane;
     }
 

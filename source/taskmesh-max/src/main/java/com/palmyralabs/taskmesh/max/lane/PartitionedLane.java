@@ -137,7 +137,7 @@ public final class PartitionedLane implements ExecutionLane, PartitionAllotments
         queue.snapshot().forEach(p -> allotments.put(p.partitionKey(), p.allotment()));
         Map<String, Integer> steps = new java.util.HashMap<>();
         signals.forEach((key, s) -> steps.put(key,
-                policy.step(s, allotments.getOrDefault(key, queue.initialAllotment()))));
+                policy.step(key, s, allotments.getOrDefault(key, queue.initialAllotment()))));
         applySteps(steps, poolCeiling);
         if (log.isDebugEnabled()) {
             log.debug("partition steps {}", new java.util.TreeMap<>(steps));

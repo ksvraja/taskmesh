@@ -184,9 +184,27 @@ class PartitionedPollerTest {
         q.offer(new PartitionedTask(new TaskRef("T", "y", "SMALL"), () -> { }));
         q.clearQueued();
         poller.poll(Instant.now(), 0, r -> submit(q, r));
-        // Both want 20 (equal allotment, cold rate), room 40: an even split, not 40 for BIG.
-        assertEquals(20, queued(q, "BIG"));
-        assertEquals(20, queued(q, "SMALL"));
+        // Both want 20 (equal allotment, cold rate); room 40 less the discovery reserve (10): an
+        // even split, not 30 for BIG.
+        assertEquals(15, queued(q, "BIG"));
+        assertEquals(15, queued(q, "SMALL"));
+    }
+
+    @Test
+    void aNewPartitionIsFoundWhenKnownOnesWantAllTheRoom() {
+        table.add("A", 1000);
+        table.add("B", 1000);
+        table.add("NEW", 5);   // newest rows
+        PartitionedExecutionQueue q = queue(40);
+        q.offer(new PartitionedTask(new TaskRef("T", "x", "A"), () -> { }));
+        q.offer(new PartitionedTask(new TaskRef("T", "y", "B"), () -> { }));
+        q.clearQueued();
+        PartitionedPoller poller = poller(q);
+        poller.poll(Instant.now(), 0, r -> submit(q, r));
+        // A and B want 20 each = the whole room; the reserve still lets the shared query run.
+        assertEquals(5, queued(q, "NEW"), table.queries.toString());
+        assertEquals(15, queued(q, "A"));
+        assertEquals(15, queued(q, "B"));
     }
 
     @Test
@@ -205,6 +223,23 @@ class PartitionedPollerTest {
         for (String p : List.of("P1", "P2", "P3", "P4", "P5", "P6")) {
             assertTrue(queued(q, p) > 0, p + " got nothing: " + table.queries);
         }
+    }
+
+    @Test
+    void anEmptyPartitionGetsADedicatedQueryBeforeFullerOnes() {
+        PartitionedExecutionQueue q = queue(1000);
+        for (String p : List.of("P1", "P2", "P3", "P4", "P5", "P6")) {
+            table.add(p, 50);
+            q.offer(new PartitionedTask(new TaskRef("T", "seed-" + p, p), () -> { }));
+        }
+        q.clearQueued();
+        for (String p : List.of("P1", "P2", "P3", "P4", "P5")) {
+            q.offer(new PartitionedTask(new TaskRef("T", "stock-" + p, p), () -> { }));   // 1 queued each
+        }
+        PartitionedPoller poller = poller(q);
+        poller.poll(Instant.now(), 0, r -> submit(q, r));
+        assertTrue(table.queries.stream().anyMatch(s -> s.startsWith("P6:")),
+                "P6 holds nothing: it is among the four dedicated queries " + table.queries);
     }
 
     @Test

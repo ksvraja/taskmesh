@@ -11,4 +11,9 @@ public interface AllotmentStepPolicy {
 
     /** Threads to add (positive), remove (negative) or 0 to hold. */
     int step(PartitionSignal signal, int allotment);
+
+    /** The same for a named partition; a policy that keeps history per partition overrides this. */
+    default int step(String partitionKey, PartitionSignal signal, int allotment) {
+        return step(signal, allotment);
+    }
 }

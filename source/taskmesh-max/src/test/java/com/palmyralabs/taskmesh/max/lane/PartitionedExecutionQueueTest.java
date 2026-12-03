@@ -170,6 +170,82 @@ class PartitionedExecutionQueueTest {
         assertEquals("A", w1.finish());
     }
 
+    /** Fills {@code partition} and has {@code n} new workers take from it; returns them. */
+    private List<Worker> run(PartitionedExecutionQueue q, String partition, int n) throws Exception {
+        fill(q, partition, 10);
+        List<Worker> ws = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            Worker w = new Worker(q);
+            assertNotNull(w.take());
+            ws.add(w);
+        }
+        assertEquals(n, of(q, partition).active());
+        return ws;
+    }
+
+    @Test
+    void aPartitionAboveTheAverageDonates() throws Exception {
+        PartitionedExecutionQueue q = new PartitionedExecutionQueue(100, 4, 8);
+        List<Worker> a = run(q, "A", 3);
+        run(q, "B", 1);
+        fill(q, "C", 3);   // C starved; A 3, B 1: average 2
+        assertEquals("A", a.get(0).finish());
+        a.get(0).take();
+        assertEquals("C", a.get(0).finish());
+    }
+
+    @Test
+    void aPartitionBelowTheAverageKeepsItsWorkerWhileAnotherIsAbove() throws Exception {
+        PartitionedExecutionQueue q = new PartitionedExecutionQueue(100, 4, 8);
+        List<Worker> b = run(q, "B", 4);
+        List<Worker> a = run(q, "A", 2);
+        fill(q, "C", 3);   // C starved; A 2, B 4: average 3
+        assertEquals("A", a.get(0).finish());
+        a.get(0).take();
+        assertEquals("A", a.get(0).finish(), "A is below the average: B donates, not A");
+        assertEquals("B", b.get(0).finish());
+        b.get(0).take();
+        assertEquals("C", b.get(0).finish());
+    }
+
+    @Test
+    void whenAllRunTheSameTheCurrentOneYields() throws Exception {
+        PartitionedExecutionQueue q = new PartitionedExecutionQueue(100, 4, 8);
+        List<Worker> a = run(q, "A", 2);
+        run(q, "B", 2);
+        fill(q, "C", 3);
+        assertEquals("A", a.get(0).finish());
+        a.get(0).take();
+        assertEquals("C", a.get(0).finish());
+    }
+
+    @Test
+    void allEqualAtOneThreadNobodyDonatesItsLast() throws Exception {
+        PartitionedExecutionQueue q = new PartitionedExecutionQueue(100, 4, 8);
+        List<Worker> a = run(q, "A", 1);
+        run(q, "B", 1);
+        fill(q, "C", 3);
+        assertEquals("A", a.get(0).finish());
+        a.get(0).take();
+        assertEquals("A", a.get(0).finish());
+    }
+
+    @Test
+    void aReducedAllotmentSendsWorkersAwayAndParksThemWhenNothingElseFits() throws Exception {
+        PartitionedExecutionQueue q = new PartitionedExecutionQueue(100, 4, 8);
+        List<Worker> a = run(q, "A", 4);
+        q.applyCycle(Map.of("A", -2), Integer.MAX_VALUE, 4, 8);
+        assertEquals(2, of(q, "A").allotment());
+        a.get(0).finish();
+        assertNull(a.get(0).take(), "A has no room and nothing else has work: park");
+        a.get(1).finish();
+        assertNull(a.get(1).take());
+        assertEquals(2, of(q, "A").active());
+        a.get(2).finish();
+        assertNotNull(a.get(2).take(), "1 of 2: room again, it sticks");
+        assertEquals(2, of(q, "A").active());
+    }
+
     @Test
     void aParkedWorkerWakesWhenWorkArrives() throws Exception {
         PartitionedExecutionQueue q = new PartitionedExecutionQueue(100, 2, 8);
@@ -232,6 +308,20 @@ class PartitionedExecutionQueueTest {
         new Worker(q).take();   // 2 of 2: saturated
         q.applyCycle(Map.of("A", 2), Integer.MAX_VALUE, 2, 8);
         assertEquals(4, of(q, "A").allotment());
+    }
+
+    @Test
+    void growthStopsAtThePoolCeilingAndGoesToTheSmallestAllotment() throws Exception {
+        PartitionedExecutionQueue q = new PartitionedExecutionQueue(100, 2, 64);
+        fill(q, "A", 10);
+        fill(q, "B", 10);
+        for (int i = 0; i < 4; i++) {
+            new Worker(q).take();   // A 2/2 and B 2/2: both saturated
+        }
+        q.applyCycle(Map.of("A", 4, "B", 4), 10, 4, 10);   // pool ceiling 10, live allotments 4
+        assertEquals(10, of(q, "A").allotment() + of(q, "B").allotment(), "6 of headroom, not 8");
+        assertEquals(5, of(q, "A").allotment());
+        assertEquals(5, of(q, "B").allotment());
     }
 
     @Test

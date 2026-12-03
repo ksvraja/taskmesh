@@ -5,6 +5,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -27,10 +28,12 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <h4>Taking a task</h4>
  * <ol>
- * <li><b>Donation</b>: a partition with work and no thread at all is served first — a worker whose
- *     own partition keeps at least one other thread moves there.</li>
+ * <li><b>Donation</b>: a partition with work and no thread at all is served first — a worker moves
+ *     there when its own partition keeps at least one other thread and runs more threads than the
+ *     average partition with threads (or all run the same number).</li>
  * <li><b>Stick</b>: otherwise the worker takes from its own partition while it has work and room
- *     ({@code active < allotment}).</li>
+ *     ({@code active < allotment}). A partition whose allotment was reduced below its threads has
+ *     no room, so its workers leave as their tasks finish — to another partition, or to park.</li>
  * <li><b>Roam</b>: otherwise it joins the partition that needs it most — the lowest
  *     {@code active / allotment} among those with work and room; ties go to the larger shortfall,
  *     then the longer queue.</li>
@@ -275,7 +278,7 @@ final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements
         }
         Partition target = null;
         Partition starved = starvedLocked();
-        if (starved != null && starved != own && own != null && own.active >= 1) {
+        if (starved != null && starved != own && own != null && own.active >= 1 && donorLocked(own)) {
             target = starved;   // donation: own keeps at least one thread
         } else if (own != null && own.hasWork() && own.hasRoom()) {
             target = own;       // stick
@@ -317,6 +320,34 @@ final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements
         return best;
     }
 
+    /**
+     * Whether the worker finishing in {@code own} may donate itself: own runs more threads than the
+     * average partition with threads, or none runs more than the average (all equal). The worker
+     * counts as still in own — its {@code active} was already lowered when its task finished.
+     */
+    private boolean donorLocked(Partition own) {
+        long sum = 0;
+        int n = 0;
+        int mine = own.active + 1;
+        for (Partition p : partitions.values()) {
+            int threads = p == own ? mine : p.active;
+            if (threads > 0) {
+                sum += threads;
+                n++;
+            }
+        }
+        if ((long) mine * n > sum) {
+            return true;
+        }
+        for (Partition p : partitions.values()) {
+            int threads = p == own ? mine : p.active;
+            if ((long) threads * n > sum) {
+                return false;   // another partition is above the average: it donates
+            }
+        }
+        return true;   // all equal: the current one yields
+    }
+
     private Partition mostNeededLocked() {
         Partition best = null;
         for (Partition p : partitions.values()) {
@@ -356,10 +387,11 @@ final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements
         try {
             int sumLive = 0;
             int liveCount = 0;
+            Map<String, Integer> grants = growthGrants(steps, Math.min(maxPool, poolCeiling));
             for (Partition p : partitions.values()) {
                 int step = steps.getOrDefault(p.key, 0);
-                if (step > 0 && p.saturated) {
-                    p.allotment = Math.min(maxAllotment, p.allotment + step);
+                if (step > 0) {
+                    p.allotment = Math.min(maxAllotment, p.allotment + grants.getOrDefault(p.key, 0));
                 } else if (step < 0) {
                     p.allotment = Math.max(minAllotment, p.allotment + step);
                 }
@@ -377,6 +409,56 @@ final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements
         } finally {
             lock.unlock();
         }
+    }
+
+    /**
+     * Growth granted this cycle (2026-12-03): positive steps of saturated partitions, never taking the
+     * live allotments past {@code cap} (the pool can hold no more). Allotments above the pool leave
+     * every partition below its allotment, so none ever reads as saturated again and workers stay
+     * where they are: a partition that started last sat at 6 of 27 threads with work queued (bench,
+     * 10 Divisions on 192 threads). When the headroom is short it goes one thread at a time to the
+     * smallest allotment among the growers. Caller holds the lock.
+     */
+    private Map<String, Integer> growthGrants(Map<String, Integer> steps, int cap) {
+        int sumLive = 0;
+        List<Partition> growers = new ArrayList<>();
+        for (Partition p : partitions.values()) {
+            if (p.live()) {
+                sumLive += p.allotment;
+            }
+            if (steps.getOrDefault(p.key, 0) > 0 && p.saturated) {
+                growers.add(p);
+            }
+        }
+        // Shrinks this cycle free room for growth in the same cycle.
+        for (Partition p : partitions.values()) {
+            int step = steps.getOrDefault(p.key, 0);
+            if (step < 0 && p.live()) {
+                sumLive -= p.allotment - Math.max(minAllotment, p.allotment + step);
+            }
+        }
+        Map<String, Integer> grants = new HashMap<>();
+        int requested = growers.stream().mapToInt(p -> Math.min(steps.get(p.key), maxAllotment - p.allotment)).sum();
+        int headroom = Math.max(0, cap - sumLive);
+        if (requested <= headroom) {
+            growers.forEach(p -> grants.put(p.key, steps.get(p.key)));
+            return grants;
+        }
+        for (int left = headroom; left > 0; left--) {
+            Partition pick = null;
+            for (Partition p : growers) {
+                int g = grants.getOrDefault(p.key, 0);
+                if (g < Math.min(steps.get(p.key), maxAllotment - p.allotment)
+                        && (pick == null || p.allotment + g < pick.allotment + grants.getOrDefault(pick.key, 0))) {
+                    pick = p;
+                }
+            }
+            if (pick == null) {
+                break;
+            }
+            grants.merge(pick.key, 1, Integer::sum);
+        }
+        return grants;
     }
 
     /**
