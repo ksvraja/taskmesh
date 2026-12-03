@@ -136,6 +136,25 @@ public class TaskmeshProperties {
          * 2026-12-03); higher values recover faster but leave a struggling source more load.
          */
         private int minAllotment = 2;
+
+        /**
+         * A partition's allotment when first seen, and after every restart (2026-12-03: 4, above the
+         * floor — a source serves far more than 4 calls at once, and the ramp from 2 cost ~10 s per
+         * grow step). Never below {@link #minAllotment}.
+         */
+        private int initialAllotment = 4;
+
+        /**
+         * Signal-driven allotments (2026-12-03): the target latency sits this far from R to D,
+         * {@code T = R + (D − R) × targetFraction}.
+         */
+        private double targetFraction = 0.7;
+
+        /** No step while latency is within this fraction of the target. */
+        private double deadBand = 0.05;
+
+        /** Growth below the target: {@code round(growthGain × (T − L) / T)} threads per cycle. */
+        private double growthGain = 10;
     }
 
     /**

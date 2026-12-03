@@ -344,24 +344,24 @@ final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements
      * live window, and returns the pool size the engine should move to from {@code currentPool}.
      *
      * <ul>
-     * <li>{@code GROW} adds one only if the partition reached its allotment since the last cycle —
+     * <li>a positive step adds that many only if the partition reached its allotment since the last cycle —
      *     a healthy latency measured on fewer threads says nothing about more (no wind-up);</li>
-     * <li>{@code SHRINK} removes one, never below the minimum allotment;</li>
+     * <li>a negative step removes that many, never below the minimum allotment;</li>
      * <li>the pool targets {@code min(maxPool, poolCeiling, sum of live allotments)}, see
      *     {@link #nextPoolSize}.</li>
      * </ul>
      */
-    int applyCycle(Map<String, AllotmentDecision> decisions, int poolCeiling, int currentPool, int maxPool) {
+    int applyCycle(Map<String, Integer> steps, int poolCeiling, int currentPool, int maxPool) {
         lock.lock();
         try {
             int sumLive = 0;
             int liveCount = 0;
             for (Partition p : partitions.values()) {
-                AllotmentDecision d = decisions.getOrDefault(p.key, AllotmentDecision.HOLD);
-                if (d == AllotmentDecision.GROW && p.saturated) {
-                    p.allotment = Math.min(maxAllotment, p.allotment + 1);
-                } else if (d == AllotmentDecision.SHRINK) {
-                    p.allotment = Math.max(minAllotment, p.allotment - 1);
+                int step = steps.getOrDefault(p.key, 0);
+                if (step > 0 && p.saturated) {
+                    p.allotment = Math.min(maxAllotment, p.allotment + step);
+                } else if (step < 0) {
+                    p.allotment = Math.max(minAllotment, p.allotment + step);
                 }
                 p.idleCycles = p.taken != p.takenAtLastCycle || p.active > 0 ? 0 : p.idleCycles + 1;
                 p.takenAtLastCycle = p.taken;

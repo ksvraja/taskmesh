@@ -221,6 +221,9 @@ class TaskMeshEngineIntegrationTest {
 
         engine.adjustPoolSize(6);
         assertEquals(6, engine.currentPoolSize());
+        // Growing with an empty queue must still start the workers (2026-12-03): work bypasses
+        // execute(), so a worker not started on the resize would never start.
+        assertEquals(6, liveWorkers("taskmesh-node-1-worker-", 6), "live worker threads after growing 3 -> 6");
 
         // above the built ceiling (8) clamps down to it, not rejected/ignored
         engine.adjustPoolSize(100);
@@ -229,6 +232,21 @@ class TaskMeshEngineIntegrationTest {
         // below 1 clamps up to 1, never zero
         engine.adjustPoolSize(0);
         assertEquals(1, engine.currentPoolSize());
+    }
+
+    /** Live threads whose name starts with {@code prefix}, waiting up to 3 s for the count to reach {@code expected}. */
+    private static int liveWorkers(String prefix, int expected) throws InterruptedException {
+        long until = System.currentTimeMillis() + 3000;
+        int n;
+        do {
+            n = (int) Thread.getAllStackTraces().keySet().stream()
+                    .filter(t -> t.isAlive() && t.getName().startsWith(prefix)).count();
+            if (n == expected) {
+                return n;
+            }
+            Thread.sleep(50);
+        } while (System.currentTimeMillis() < until);
+        return n;
     }
 
     @Test

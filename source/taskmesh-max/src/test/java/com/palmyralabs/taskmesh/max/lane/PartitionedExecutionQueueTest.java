@@ -130,9 +130,9 @@ class PartitionedExecutionQueueTest {
         Worker c1 = new Worker(q), c2 = new Worker(q), c3 = new Worker(q);
         c1.take();
         c2.take();   // C 2 of 2: saturated
-        q.applyCycle(Map.of("C", AllotmentDecision.GROW), Integer.MAX_VALUE, 8, 8);
+        q.applyCycle(Map.of("C", 1), Integer.MAX_VALUE, 8, 8);
         c3.take();   // C 3 of 3
-        q.applyCycle(Map.of("C", AllotmentDecision.GROW), Integer.MAX_VALUE, 8, 8);
+        q.applyCycle(Map.of("C", 1), Integer.MAX_VALUE, 8, 8);
         assertEquals(4, of(q, "C").allotment());
         fill(q, "B", 10);   // B 0 of 2, C 3 of 4
         Worker f1 = new Worker(q), f2 = new Worker(q), f3 = new Worker(q);
@@ -223,19 +223,31 @@ class PartitionedExecutionQueueTest {
     }
 
     @Test
+    void aPositiveStepAddsThatManyWhenSaturated() throws Exception {
+        PartitionedExecutionQueue q = new PartitionedExecutionQueue(100, 2, 8);
+        fill(q, "A", 10);
+        new Worker(q).take();
+        q.applyCycle(Map.of("A", 2), Integer.MAX_VALUE, 2, 8);
+        assertEquals(2, of(q, "A").allotment(), "a step of two on an allotment it never filled is ignored");
+        new Worker(q).take();   // 2 of 2: saturated
+        q.applyCycle(Map.of("A", 2), Integer.MAX_VALUE, 2, 8);
+        assertEquals(4, of(q, "A").allotment());
+    }
+
+    @Test
     void growNeedsSaturationShrinkStopsAtTwo() throws Exception {
         PartitionedExecutionQueue q = new PartitionedExecutionQueue(100, 2, 8);
         fill(q, "A", 10);
         Worker w1 = new Worker(q);
         w1.take();   // 1 of 2: not saturated
-        q.applyCycle(Map.of("A", AllotmentDecision.GROW), Integer.MAX_VALUE, 2, 8);
+        q.applyCycle(Map.of("A", 1), Integer.MAX_VALUE, 2, 8);
         assertEquals(2, of(q, "A").allotment(), "GROW on an allotment it never filled is ignored");
         Worker w2 = new Worker(q);
         w2.take();   // 2 of 2: saturated
-        q.applyCycle(Map.of("A", AllotmentDecision.GROW), Integer.MAX_VALUE, 2, 8);
+        q.applyCycle(Map.of("A", 1), Integer.MAX_VALUE, 2, 8);
         assertEquals(3, of(q, "A").allotment());
         for (int i = 0; i < 5; i++) {
-            q.applyCycle(Map.of("A", AllotmentDecision.SHRINK), Integer.MAX_VALUE, 2, 8);
+            q.applyCycle(Map.of("A", -1), Integer.MAX_VALUE, 2, 8);
         }
         assertEquals(PartitionedExecutionQueue.MIN_ALLOTMENT, of(q, "A").allotment());
     }
@@ -283,7 +295,7 @@ class PartitionedExecutionQueueTest {
         PartitionedExecutionQueue q = new PartitionedExecutionQueue(100, 2, 64, 4);
         fill(q, "A", 1);
         assertEquals(4, of(q, "A").allotment(), "starts at the minimum when it is above the initial allotment");
-        q.applyCycle(Map.of("A", AllotmentDecision.SHRINK), Integer.MAX_VALUE, 4, 64);
+        q.applyCycle(Map.of("A", -1), Integer.MAX_VALUE, 4, 64);
         assertEquals(4, of(q, "A").allotment(), "never shrinks below it");
     }
 }

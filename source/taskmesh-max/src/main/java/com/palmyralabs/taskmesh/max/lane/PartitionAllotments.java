@@ -27,6 +27,10 @@ public interface PartitionAllotments {
         }
 
         @Override
+        public void applySignals(Map<String, PartitionSignal> signals, int poolCeiling) {
+        }
+
+        @Override
         public List<PartitionSnapshot> snapshot() {
             return List.of();
         }
@@ -38,6 +42,13 @@ public interface PartitionAllotments {
      * {@link Integer#MAX_VALUE} means no target-side limit.
      */
     void apply(Map<String, AllotmentDecision> decisions, int poolCeiling);
+
+    /**
+     * One cycle, steered by the lane's {@link AllotmentStepPolicy} (2026-12-03): each partition's
+     * signal becomes a signed step (a partition not in the map holds), then the pool steps as in
+     * {@link #apply}.
+     */
+    void applySignals(Map<String, PartitionSignal> signals, int poolCeiling);
 
     /** Every partition the queue has seen, for diagnostics. In-process only. */
     List<PartitionSnapshot> snapshot();

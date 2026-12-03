@@ -190,9 +190,14 @@ final class ProfileFactories {
         }
         long pollMax = properties.getPollMaxMillis() > 0 ? properties.getPollMaxMillis()
                 : properties.getQueryIntervalSeconds() * 1000L;
-        return new com.palmyralabs.taskmesh.max.lane.PartitionedLane((PartitionedTaskLedger) claimStrategy,
+        var partition = properties.getPartition();
+        var lane = new com.palmyralabs.taskmesh.max.lane.PartitionedLane((PartitionedTaskLedger) claimStrategy,
                 properties.getQueueCapacity(), properties.getWorkerPoolSize(), properties.getPollMinMillis(),
-                pollMax, properties.getPartition().getMinAllotment(), nodeInfoProvider.nodeId());
+                pollMax, partition.getMinAllotment(), partition.getInitialAllotment(), nodeInfoProvider.nodeId());
+        lane.setStepPolicy(new com.palmyralabs.taskmesh.max.lane.TargetStepPolicy(partition.getTargetFraction(),
+                partition.getDeadBand(), com.palmyralabs.taskmesh.max.lane.AllotmentGrowth.gap(partition.getGrowthGain()),
+                com.palmyralabs.taskmesh.max.lane.AllotmentReduction.ratio()));
+        return lane;
     }
 
     /** The throttled promoter's fixed tick: it counts tm_in_flight this often and promotes below low. */

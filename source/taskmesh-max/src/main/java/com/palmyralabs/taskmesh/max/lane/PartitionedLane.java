@@ -27,8 +27,12 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public final class PartitionedLane implements ExecutionLane, PartitionAllotments {
 
-    /** A partition's allotment when first seen (and after every restart). */
-    public static final int INITIAL_ALLOTMENT = 2;
+    /**
+     * A partition's allotment when first seen (and after every restart), unless
+     * {@code taskmesh.partition.initial-allotment} says otherwise. 4, not the floor of 2 (2026-12-03): a
+     * source serves far more than 4 calls at once, and each grow step from 2 cost ~10 s of ramp.
+     */
+    public static final int INITIAL_ALLOTMENT = 4;
     /** Seconds one task is assumed to take on one thread until a partition is measured. */
     public static final double COLD_TASK_SECONDS = 3.0;
 
@@ -38,6 +42,7 @@ public final class PartitionedLane implements ExecutionLane, PartitionAllotments
     private final String nodeId;
     private volatile IntSupplier currentPool;
     private volatile IntConsumer resizePool;
+    private volatile AllotmentStepPolicy stepPolicy = TargetStepPolicy.defaults();
 
     /**
      * @param depth         the queue's depth, per partition and in total
@@ -45,9 +50,10 @@ public final class PartitionedLane implements ExecutionLane, PartitionAllotments
      * @param pollMinMillis the shortest delay between polls
      * @param pollMaxMillis the longest; the horizon each partition is filled for is twice this
      * @param minAllotment  the fewest threads a partition shrinks to ({@code taskmesh.partition.min-allotment})
+     * @param initialAllotment a new partition's allotment ({@code taskmesh.partition.initial-allotment})
      */
     public PartitionedLane(PartitionedTaskLedger ledger, int depth, int maxPool, long pollMinMillis,
-                           long pollMaxMillis, int minAllotment, String nodeId) {
+                           long pollMaxMillis, int minAllotment, int initialAllotment, String nodeId) {
         this(new PartitionedPoller.ClaimableSource() {
             @Override
             public List<TaskRef> inPartition(Instant now, String partitionKey, int limit) {
@@ -58,14 +64,19 @@ public final class PartitionedLane implements ExecutionLane, PartitionAllotments
             public List<TaskRef> excluding(Instant now, Collection<String> partitionKeys, int limit) {
                 return ledger.pullPendingExcludingPartitions(now, partitionKeys, limit);
             }
-        }, depth, maxPool, pollMinMillis, pollMaxMillis, minAllotment, nodeId);
+        }, depth, maxPool, pollMinMillis, pollMaxMillis, minAllotment, initialAllotment, nodeId);
     }
 
     PartitionedLane(PartitionedPoller.ClaimableSource source, int depth, int maxPool, long pollMinMillis,
                     long pollMaxMillis, int minAllotment, String nodeId) {
+        this(source, depth, maxPool, pollMinMillis, pollMaxMillis, minAllotment, INITIAL_ALLOTMENT, nodeId);
+    }
+
+    PartitionedLane(PartitionedPoller.ClaimableSource source, int depth, int maxPool, long pollMinMillis,
+                    long pollMaxMillis, int minAllotment, int initialAllotment, String nodeId) {
         this.maxPool = Math.max(1, maxPool);
         this.nodeId = nodeId;
-        this.queue = new PartitionedExecutionQueue(depth, INITIAL_ALLOTMENT, this.maxPool, minAllotment);
+        this.queue = new PartitionedExecutionQueue(depth, initialAllotment, this.maxPool, minAllotment);
         this.poller = new PartitionedPoller(queue, source, COLD_TASK_SECONDS, 2.0 * pollMaxMillis / 1000.0,
                 pollMinMillis, pollMaxMillis, nodeId);
     }
@@ -110,10 +121,39 @@ public final class PartitionedLane implements ExecutionLane, PartitionAllotments
 
     @Override
     public void apply(Map<String, AllotmentDecision> decisions, int poolCeiling) {
+        Map<String, Integer> steps = new java.util.HashMap<>();
+        decisions.forEach((key, d) -> steps.put(key, switch (d) {
+            case GROW -> 1;
+            case SHRINK -> -1;
+            case HOLD -> 0;
+        }));
+        applySteps(steps, poolCeiling);
+    }
+
+    @Override
+    public void applySignals(Map<String, PartitionSignal> signals, int poolCeiling) {
+        AllotmentStepPolicy policy = stepPolicy;
+        Map<String, Integer> allotments = new java.util.HashMap<>();
+        queue.snapshot().forEach(p -> allotments.put(p.partitionKey(), p.allotment()));
+        Map<String, Integer> steps = new java.util.HashMap<>();
+        signals.forEach((key, s) -> steps.put(key,
+                policy.step(s, allotments.getOrDefault(key, queue.initialAllotment()))));
+        applySteps(steps, poolCeiling);
+        if (log.isDebugEnabled()) {
+            log.debug("partition steps {}", new java.util.TreeMap<>(steps));
+        }
+    }
+
+    /** Replaces the step policy {@link #applySignals} uses. Default: {@link TargetStepPolicy#defaults()}. */
+    public void setStepPolicy(AllotmentStepPolicy stepPolicy) {
+        this.stepPolicy = java.util.Objects.requireNonNull(stepPolicy);
+    }
+
+    private void applySteps(Map<String, Integer> steps, int poolCeiling) {
         IntSupplier current = currentPool;
         IntConsumer resize = resizePool;
         int before = current != null ? current.getAsInt() : 0;
-        int next = queue.applyCycle(decisions, poolCeiling, before, maxPool);
+        int next = queue.applyCycle(steps, poolCeiling, before, maxPool);
         if (resize != null && next != before) {
             resize.accept(next);
             log.info("taskmesh partitioned pool {} -> {} on node {} (ceiling {})", before, next, nodeId,

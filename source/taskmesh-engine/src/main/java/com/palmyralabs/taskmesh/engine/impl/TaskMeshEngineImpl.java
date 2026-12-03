@@ -296,6 +296,12 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
             if (bounded > current) {
                 workerPool.setMaximumPoolSize(bounded);
                 workerPool.setCorePoolSize(bounded);
+                // setCorePoolSize starts at most as many threads as the queue holds at this
+                // instant, and none once it is empty. Work is pushed into the queue directly
+                // (never through execute()), so a thread not started here would never start:
+                // the pool would sit below its size for good (bench, 2026-12-03: pool 38,
+                // 32 live workers, partitions stuck below their allotments).
+                workerPool.prestartAllCoreThreads();
             } else {
                 workerPool.setCorePoolSize(bounded);
                 workerPool.setMaximumPoolSize(bounded);
