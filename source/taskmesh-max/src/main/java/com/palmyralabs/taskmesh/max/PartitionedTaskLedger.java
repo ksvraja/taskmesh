@@ -1,6 +1,5 @@
 package com.palmyralabs.taskmesh.max;
 import com.palmyralabs.taskmesh.api.PartitionHoldFilter;
-import com.palmyralabs.taskmesh.api.PartitionWeights;
 import java.util.ArrayList;
 import java.util.Set;
 import org.slf4j.Logger;
@@ -24,6 +23,7 @@ import com.palmyralabs.taskmesh.api.RenewOutcome;
 import com.palmyralabs.taskmesh.api.RetryPolicy;
 import com.palmyralabs.taskmesh.api.TaskLedger;
 import com.palmyralabs.taskmesh.api.TaskRef;
+import com.palmyralabs.taskmesh.engine.AbstractTaskLedger;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
@@ -90,7 +90,7 @@ import java.util.List;
  * instance per node.
  */
 @RequiredArgsConstructor
-public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
+public class PartitionedTaskLedger extends AbstractTaskLedger {
 
     /** Reason code for a task terminated at claim time because its budget was already spent (D33). */
     static final String RETRY_BUDGET_EXHAUSTED = "RETRY_BUDGET_EXHAUSTED";
@@ -108,18 +108,20 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
     private final Duration reservationWindow;
     private static final Logger log = LoggerFactory.getLogger(PartitionedTaskLedger.class);
 
-    /** Held partitions (e.g. paused Divisions): their retries are deferred at claim time. */
+    /**
+     * Held partitions (e.g. paused Divisions): no row of theirs is polled or counted as claimable
+     * (2026-12-04). A claim itself is never refused for a hold: the direct paths (operator re-run,
+     * priority) are the override.
+     */
     private volatile PartitionHoldFilter holdFilter =
             PartitionHoldFilter.NONE;
 
-    /** Partition weights (e.g. per-Division source health): the poll result is interleaved by them. */
-    private volatile PartitionWeights partitionWeights =
-            PartitionWeights.NONE;
+    /** The task types the hold filter is asked about: the engine's registered types. */
+    private volatile List<String> taskTypes = List.of();
 
-    /** Installs the consumer's partition weights; null restores {@code NONE} (today's order). */
-    public void setPartitionWeights(PartitionWeights partitionWeights) {
-        this.partitionWeights = partitionWeights == null ? PartitionWeights.NONE
-                : partitionWeights;
+    /** The engine's task types, which the hold filter is asked about; none means nothing is held. */
+    public void setTaskTypes(java.util.Collection<String> taskTypes) {
+        this.taskTypes = taskTypes == null ? List.of() : List.copyOf(taskTypes);
     }
 
     /** Installs the consumer's hold filter; null restores {@code NONE}. */
@@ -130,11 +132,6 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
     @Override
     public ClaimOutcome claim(TaskRef taskRef) {
         Instant now = Instant.now();
-        caps.pickedUp(taskRef);
-        if (isHeld(taskRef) && deferHeldRetry(taskRef, now)) {
-            // Not ours to run while the partition is held: LOST is the engine's silent "skip".
-            return ClaimOutcome.LOST;
-        }
         int rows = inFlightRepository.claim(taskRef.taskType(), taskRef.taskId(), nodeInfoProvider.nodeId(), now,
                 now.minus(reclaimWindow), now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout),
                 now.plus(leaseDuration));
@@ -143,59 +140,70 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
         }
         ClaimOutcome outcome = admitOrTerminate(taskRef);
         if (outcome == ClaimOutcome.WON) {
-            caps.claimed(taskRef);
             drainRates.recordClaim(taskRef.taskType(), taskRef.partitionKey());
         }
         return outcome;
     }
 
-    /** Running and waiting tasks per partition, and each poll's room (2026-12-02). */
-    private final RunningCaps caps = new RunningCaps();
-
     /** Claims per partition, smoothed by the promoter's tick (2026-12-02). */
     private final PartitionDrainRates drainRates = new PartitionDrainRates();
 
-    private List<TaskRef> claimableExcluding(Instant now, String taskType, Set<String> excluded, int n) {
-        return excluded.isEmpty()
-                ? inFlightRepository.findClaimable(nodeInfoProvider.nodeId(), now, now.minus(reservationWindow),
-                        now.minus(affinityWindow), now.minus(claimTimeout), PageRequest.of(0, n))
-                : inFlightRepository.findClaimableExcluding(nodeInfoProvider.nodeId(), now, now.minus(reservationWindow),
-                        now.minus(affinityWindow), now.minus(claimTimeout), taskType, excluded, PageRequest.of(0, n));
+    /**
+     * Held {@code taskType|partitionKey} pairs, from the hold filter for every task type
+     * ({@link TmInFlightRepository#NOTHING_HELD} when none). A failing filter holds nothing: a
+     * fault there never stops the work.
+     */
+    private java.util.Collection<String> held() {
+        PartitionHoldFilter filter = holdFilter;
+        if (filter == PartitionHoldFilter.NONE) {
+            return TmInFlightRepository.NOTHING_HELD;
+        }
+        Set<String> pairs = new java.util.HashSet<>();
+        try {
+            for (String type : taskTypes) {
+                if (filter.hasExclusions(type)) {
+                    for (String key : filter.excludedPartitionKeys(type)) {
+                        pairs.add(type + "|" + key);
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            log.warn("PartitionHoldFilter failed; treating nothing as held", e);
+            return TmInFlightRepository.NOTHING_HELD;
+        }
+        return pairs.isEmpty() ? TmInFlightRepository.NOTHING_HELD : pairs;
     }
 
-    private boolean isHeld(TaskRef taskRef) {
+    /** Every partition key held right now, over all task types (the pressure engine leaves them alone). */
+    public Set<String> heldPartitionKeys() {
+        PartitionHoldFilter filter = holdFilter;
+        if (filter == PartitionHoldFilter.NONE) {
+            return Set.of();
+        }
+        Set<String> keys = new java.util.HashSet<>();
+        try {
+            for (String type : taskTypes) {
+                if (filter.hasExclusions(type)) {
+                    keys.addAll(filter.excludedPartitionKeys(type));
+                }
+            }
+        } catch (RuntimeException e) {
+            log.warn("PartitionHoldFilter failed; treating nothing as held", e);
+            return Set.of();
+        }
+        return keys;
+    }
+
+    /** Whether this task's partition is held right now: the lane drops such tasks from its queue. */
+    public boolean isHeld(TaskRef taskRef) {
         try {
             PartitionHoldFilter filter = holdFilter;
             return filter.hasExclusions(taskRef.taskType())
                     && filter.excludedPartitionKeys(taskRef.taskType()).contains(taskRef.partitionKey());
         } catch (RuntimeException e) {
-            // A failing filter must not stop first executions; a retry then simply runs.
             log.warn("PartitionHoldFilter failed for {}; treating it as not held", taskRef, e);
             return false;
         }
-    }
-
-    /**
-     * A retry of a held partition is not run: its {@code next_retry_at} is pushed out by
-     * the same backoff interval {@link #retryRelease} gave it ({@code retry_count + 1}), and
-     * nothing else changes — no counter (no claim happened), no other table. Only a row that
-     * is waiting to retry ({@code RELEASED}) and that this node may claim right now is
-     * deferred, fenced on its current {@code retry_count} so a concurrent claim elsewhere
-     * wins cleanly. Anything else — a first execution, a yielded task — returns false and
-     * goes on to the ordinary claim.
-     */
-    private boolean deferHeldRetry(TaskRef taskRef, Instant now) {
-        TmInFlightEntity hot = inFlightRepository.findById(new TaskId(taskRef.taskType(), taskRef.taskId())).orElse(null);
-        if (hot == null || hot.getStatus() != TaskStatus.RELEASED) {
-            return false;
-        }
-        Instant next = retryPolicy.nextRetryAt(hot.getRetryCount() + 1);
-        int deferred = inFlightRepository.deferRetry(taskRef.taskType(), taskRef.taskId(), nodeInfoProvider.nodeId(),
-                hot.getRetryCount(), next, now, now.minus(affinityWindow));
-        if (deferred == 1) {
-            log.debug("Retry of {} deferred to {}: partition {} is held", taskRef, next, taskRef.partitionKey());
-        }
-        return deferred == 1;
     }
 
     /**
@@ -254,14 +262,13 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
     }
 
     @Override
-    public ReleaseOutcome release(TaskRef taskRef, ReleaseRequest request) {
-        caps.released(taskRef);
-        return switch (request.disposition()) {
-            case COMPLETED -> terminalRelease(taskRef, TaskStatus.COMPLETED, request);
-            case FAILED_TERMINAL -> terminalRelease(taskRef, TaskStatus.FAILED, request);
-            case RETRY -> retryRelease(taskRef, request);
-            case YIELD -> yieldRelease(taskRef);
-        };
+    protected ReleaseOutcome completedRelease(TaskRef taskRef, ReleaseRequest request) {
+        return terminalRelease(taskRef, TaskStatus.COMPLETED, request);
+    }
+
+    @Override
+    protected ReleaseOutcome failedRelease(TaskRef taskRef, ReleaseRequest request) {
+        return terminalRelease(taskRef, TaskStatus.FAILED, request);
     }
 
     /**
@@ -298,7 +305,8 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
      * gave. {@code attempt_count} is never touched here — only an operator
      * {@code rerun} moves the outer counter.
      */
-    private ReleaseOutcome retryRelease(TaskRef taskRef, ReleaseRequest request) {
+    @Override
+    protected ReleaseOutcome retryRelease(TaskRef taskRef, ReleaseRequest request) {
         Instant now = Instant.now();
         // Hot row first, then cold in the exhaustion branch — same single lock order as
         // terminalRelease, for the same reason.
@@ -333,74 +341,25 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
 
     /**
      * Cooperative hand-back while the lease is still held (D33) — the row
-     * returns to {@code QUEUED} reserved to this node, the lease is dropped,
-     * and neither the retry budget nor the backoff gate is touched, so it is
-     * immediately claimable again once whatever caused the yield clears.
-     * Fenced by {@code node_id} like every other release.
+     * becomes {@code YIELDED} reserved to this node, the lease is dropped,
+     * and the retry budget is not touched. Claimable again from
+     * {@code claimableAt}: at once for an ordinary yield, later for a
+     * {@code ClaimCheck} hold (2026-12-04). Fenced by {@code node_id} like
+     * every other release.
      */
-    private ReleaseOutcome yieldRelease(TaskRef taskRef) {
+    @Override
+    protected ReleaseOutcome yieldRelease(TaskRef taskRef, Instant claimableAt) {
+        // Truncated to the column's precision: a value rounded up on store could lie in the future.
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         int fenced = inFlightRepository.markYielded(taskRef.taskType(), taskRef.taskId(),
-                nodeInfoProvider.nodeId(), Instant.now());
+                nodeInfoProvider.nodeId(), now, claimableAt != null ? claimableAt : now);
         return fenced == 1 ? ReleaseOutcome.OK : ReleaseOutcome.LOST_OWNERSHIP;
     }
 
     @Override
     public List<TaskRef> pullPending(Instant now, int limit) {
-        PartitionWeights weights = partitionWeights;
-        if (weights == PartitionWeights.NONE) {
-            return inFlightRepository.findClaimable(nodeInfoProvider.nodeId(), now, now.minus(reservationWindow),
-                    now.minus(affinityWindow), now.minus(claimTimeout), PageRequest.of(0, limit));
-        }
-        // Shares: a partition at its share of the node's slots is left out of the page (one task type
-        // is excluded in the query, the weighted one in practice); the others get at most their
-        // remaining room. Room counts what runs here AND what still waits in the execution queue.
-        RunningCaps.Poll poll = caps.startPoll(inFlightRepository.findRunning(nodeInfoProvider.nodeId()), weights,
-                System.nanoTime());
-        Map<String, Set<String>> fullByType = poll.fullByType();
-        List<TaskRef> page;
-        if (fullByType.size() == 1) {
-            Map.Entry<String, Set<String>> full = fullByType.entrySet().iterator().next();
-            page = claimableExcluding(now, full.getKey(), full.getValue(), limit);
-        } else {
-            page = inFlightRepository.findClaimable(nodeInfoProvider.nodeId(), now, now.minus(reservationWindow),
-                    now.minus(affinityWindow), now.minus(claimTimeout), PageRequest.of(0, limit));
-        }
-        List<TaskRef> rows = new ArrayList<>(page.size());
-        boolean trimmed = poll.admit(page, rows, limit);
-        // Capped partitions' older rows crowd the page: look past them, excluding each partition as it
-        // fills, up to MAX_REFILLS more queries (2026-12-02: with two capped partitions ahead a single
-        // refill left ~17 tasks a poll and the workers idle).
-        int refills = 0;
-        boolean more = page.size() == limit;
-        String type = RunningCaps.singleType(page);
-        while (trimmed && more && rows.size() < limit && type != null && refills < RunningCaps.MAX_REFILLS) {
-            refills++;
-            int want = limit - rows.size();
-            Set<String> full = poll.full(type);
-            // The query sorts oldest first, so it returns the rows already taken again: ask for those
-            // plus the ones wanted, or the refill comes back as duplicates and the page stays short.
-            int already = (int) rows.stream()
-                    .filter(r -> !(r.taskType().equals(type) && full.contains(r.partitionKey()))).count();
-            List<TaskRef> next = claimableExcluding(now, type, full, already + want);
-            more = next.size() == already + want;
-            trimmed = poll.admit(next, rows, limit);
-        }
-        // The last query came back short: every row outside the full partitions is taken, so the
-        // rows left out by their share fill the rest (work-conserving, 2026-12-02).
-        int overflow = !more && rows.size() < limit ? poll.overflow(rows, limit) : 0;
-        caps.handedOut(rows, System.nanoTime());
-        if (log.isDebugEnabled()) {
-            log.debug("poll limit {}: occupied {}, full {}, page {}, handed {} after {} refills, {} overflow",
-                    limit, poll.occupied(), fullByType, RunningCaps.byPartition(page), RunningCaps.byPartition(rows),
-                    refills, overflow);
-        }
-        if (rows.size() <= 1) {
-            return rows;
-        }
-        // Same rows, reordered by partition weight: the engine pushes them into its FIFO queue in this
-        // order, so a slow partition's tasks are spread out. Nothing is dropped: a partition not
-        // measured yet is pushed as is (2026-12-02).
-        return WeightedInterleave.order(rows, weights);
+        return inFlightRepository.findClaimable(nodeInfoProvider.nodeId(), now, now.minus(reservationWindow),
+                now.minus(affinityWindow), now.minus(claimTimeout), held(), PageRequest.of(0, limit));
     }
 
     /**
@@ -411,7 +370,7 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
     public List<TaskRef> pullPendingInPartition(Instant now, String partitionKey, int limit) {
         return inFlightRepository.findClaimableInPartition(nodeInfoProvider.nodeId(), now,
                 now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout), partitionKey,
-                PageRequest.of(0, Math.max(1, limit)));
+                held(), PageRequest.of(0, Math.max(1, limit)));
     }
 
     /**
@@ -423,10 +382,10 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
         PageRequest page = PageRequest.of(0, Math.max(1, limit));
         return excluded.isEmpty()
                 ? inFlightRepository.findClaimable(nodeInfoProvider.nodeId(), now, now.minus(reservationWindow),
-                        now.minus(affinityWindow), now.minus(claimTimeout), page)
+                        now.minus(affinityWindow), now.minus(claimTimeout), held(), page)
                 : inFlightRepository.findClaimableNotInPartitions(nodeInfoProvider.nodeId(), now,
                         now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout), excluded,
-                        page);
+                        held(), page);
     }
 
     /**
@@ -441,7 +400,7 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
      */
     public long countClaimable(Instant now) {
         return inFlightRepository.countClaimable(nodeInfoProvider.nodeId(), now,
-                now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout));
+                now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout), held());
     }
 
     /**
@@ -451,7 +410,7 @@ public class PartitionedTaskLedger implements ClaimStrategy, TaskLedger {
     public Map<String, Long> countClaimableByPartition(Instant now) {
         Map<String, Long> out = new HashMap<>();
         for (Object[] row : inFlightRepository.countClaimableByPartition(nodeInfoProvider.nodeId(), now,
-                now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout))) {
+                now.minus(reservationWindow), now.minus(affinityWindow), now.minus(claimTimeout), held())) {
             out.put(PartitionDrainRates.key((String) row[0], (String) row[1]), ((Number) row[2]).longValue());
         }
         return out;

@@ -18,7 +18,6 @@ import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import com.palmyralabs.taskmesh.api.PartitionWeights;
 import com.palmyralabs.taskmesh.api.TaskRef;
 import com.palmyralabs.taskmesh.max.entity.TmTaskEntity;
 import com.palmyralabs.taskmesh.max.repository.TmInFlightRepository;
@@ -158,19 +157,13 @@ class PromotionPassTest {
     }
 
     @Test
-    void byWeightSharesTheRunAndPassesOnUnusedShares() {
+    void evenlySharesTheRunAndPassesOnUnusedShares() {
         List<TmTaskEntity> rows = new java.util.ArrayList<>();
         for (int i = 0; i < 10; i++) {
             rows.add(row("A"));
         }
         rows.add(row("B"));
-        PartitionWeights equal = new PartitionWeights() {
-            @Override
-            public double weight(String taskType, String partitionKey) {
-                return 1.0;
-            }
-        };
-        List<TmTaskEntity> kept = PromotionPass.byWeight(rows, 6, equal);
+        List<TmTaskEntity> kept = PromotionPass.evenly(rows, 6);
         assertEquals(6, kept.size(), "B could use only 1 of its 3: A takes the rest");
         assertEquals(1, kept.stream().filter(r -> r.getPartitionKey().equals("B")).count());
     }

@@ -118,8 +118,9 @@ public class TaskmeshProperties {
 
     /**
      * In-memory queue and poller ({@link QueueMode}, 2026-12-03). {@code PARTITIONED} is honoured by
-     * taskmesh-max only; with it the worker pool follows the partitions' allotments, which the
-     * consumer steers each cycle through the lane's {@code PartitionAllotments}.
+     * taskmesh-max only; with it the worker pool follows the partitions' allotments, which taskmesh
+     * steers from the tasks' pressure readings ({@link Pressure}). Unset, taskmesh-max runs {@code PARTITIONED}
+     * (2026-12-05, its auto-configuration sets it); the other tiers always run {@code FIFO}.
      */
     private QueueMode queueMode = QueueMode.FIFO;
 
@@ -143,26 +144,86 @@ public class TaskmeshProperties {
          * grow step). Never below {@link #minAllotment}.
          */
         private int initialAllotment = 4;
+    }
 
+    /** Pressure regulation of the {@code PARTITIONED} queue ({@code taskmesh.pressure.*}, 2026-12-04). */
+    private Pressure pressure = new Pressure();
+
+    /**
+     * Tasks report {@code int} readings per channel ({@code TaskContext.pressure(n)}); taskmesh-max keeps
+     * each channel inside its band by stepping partition allotments (scope {@code PARTITION}) or the
+     * node's pool ceiling (scope {@code NODE}). Readings on an undeclared channel are dropped.
+     */
+    @Getter
+    @Setter
+    public static class Pressure {
+        /** The slowest readings of a block kept for its trim, tail and p95 (2026-12-05; exact while its slowest 5% fit). */
+        private int slowestKept = 256;
+        /** A block closes on the timer once this old, with at least {@link #minBlockReadings} (by time only). */
+        private int blockSeconds = 5;
+        private int minBlockReadings = 8;
+        /** Blocks kept for the smoothed value. */
+        private int blocksKept = 24;
+        /** Weight of the newest block in the smoothed value. */
+        private double alpha = 0.3;
+        /** A block counts this long; after it, the partition restarts as if unmeasured. */
+        private int validSeconds = 180;
+        /** Running with no reading for this long: treated as failing. */
+        private int silentSeconds = 30;
+        /** Idle this long: forgotten (back to the initial allotment). */
+        private int fadeMinutes = 15;
+        /** A block with at least this share of failures is failing: cut at once in proportion. */
+        private double failingShare = 0.10;
+        /** A failure counts as at least this many times the band's high. */
+        private int failureFloorFactor = 4;
+        /** The timer: aged blocks, time rules, the pool. */
+        private int tickSeconds = 1;
+        /** The step model's numbers (the curved model, the only one since 2026-12-05). */
+        private Curved curved = new Curved();
         /**
-         * Signal-driven allotments (2026-12-03): the target latency sits this far from R to D,
-         * {@code T = R + (D − R) × targetFraction}. 0.5 (was 0.7 until 2026-12-03: on the bench 0.7 held
-         * busy Divisions ~50% past their source knee).
+         * Declared channels. Default: {@code 1} per partition, band {@code 250-450}; {@code 2} node-wide,
+         * band {@code 100-250}. Declaring any channel replaces the defaults.
          */
-        private double targetFraction = 0.5;
+        private java.util.Map<Integer, Channel> channels = defaultChannels();
 
-        /** No step while latency is within this fraction of the target. */
-        private double deadBand = 0.05;
+        private static java.util.Map<Integer, Channel> defaultChannels() {
+            java.util.Map<Integer, Channel> m = new java.util.TreeMap<>();
+            m.put(1, new Channel("PARTITION", "250-450"));
+            m.put(2, new Channel("NODE", "100-250"));
+            return m;
+        }
+    }
 
-        /** Growth below the target: {@code round(growthGain × (T − L) / T)} threads per cycle. */
-        private double growthGain = 10;
+    /**
+     * The curved model (the only one since 2026-12-05). Its tuned numbers are a code default
+     * ({@code CurvedPressureModel.TUNED}); {@code spec} lays option keys over them, e.g. {@code s2.growN=6,umGrow=0.5:0.75:1}
+     * (blank: the tuned model). Keys as in {@code CurvedPressureModel.Settings.parse}; {@code s2.}-prefixed keys apply from R up.
+     */
+    @Getter
+    @Setter
+    public static class Curved {
+        private String spec = "";
+    }
 
-        /**
-         * Memory per partition between R and D (2026-12-03): weight of the newest estimate of the
-         * allotment that would hit the target; the allotment moves once it is a whole thread away.
-         * 0 = no memory (the step is decided from this cycle's signal alone).
-         */
-        private double stepHistoryWeight = 0.3;
+    @Getter
+    @Setter
+    public static class Channel {
+        /** {@code PARTITION} or {@code NODE}. */
+        private String scope = "PARTITION";
+        /** {@code low-high}, e.g. {@code 250-450}; the application's {@code PressureBands} may override it per partition. */
+        private String band;
+        /** Correct each block's latency for its document-size mix (2026-12-05). */
+        private boolean sizeNorm;
+        /** The usage-mode detector's spec, e.g. {@code kind=cussr,l0=42.5} (empty: defaults). */
+        private String usage;
+
+        public Channel() {
+        }
+
+        public Channel(String scope, String band) {
+            this.scope = scope;
+            this.band = band;
+        }
     }
 
     /**

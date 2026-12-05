@@ -5,7 +5,6 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -15,7 +14,6 @@ import java.util.function.ToLongFunction;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import com.palmyralabs.taskmesh.api.PartitionWeights;
 import com.palmyralabs.taskmesh.max.entity.TmTaskEntity;
 import com.palmyralabs.taskmesh.max.repository.TmTaskRepository;
 
@@ -28,7 +26,7 @@ import com.palmyralabs.taskmesh.max.repository.TmTaskRepository;
  *     window is full (counted rows), when a run finds less than it asked for (the backlog that is
  *     not excluded is used up), or after six runs.</li>
  * <li><b>Run 7</b>, only if something was excluded and the node is still below its high mark by
- *     raw rows: the oldest rows with no exclusions, shared among their partitions by weight. A
+ *     raw rows: the oldest rows with no exclusions, shared equally among their partitions. A
  *     safety net for rates that lag a recovery; bounded by raw rows so it cannot pile up.</li>
  * </ol>
  * A chunk that loses rows to a peer node is simply followed by the next run, which selects again.
@@ -53,7 +51,7 @@ final class PromotionPass {
      * Promotes up to {@code limit} rows towards {@code high}; returns the rows promoted.
      * {@code recount} re-measures the node's rows after a chunk was partly lost to a peer.
      */
-    int run(String taskType, PromotionTargets targets, int high, int limit, PartitionWeights weights, Instant now,
+    int run(String taskType, PromotionTargets targets, int high, int limit, Instant now,
             Supplier<Map<String, Long>> recount) {
         int total = 0;
         int chunkNo = 0;
@@ -71,7 +69,7 @@ final class PromotionPass {
             }
             List<TmTaskEntity> kept = keepUpTo(rows, want, p -> targets.room(p));
             excludedAny |= kept.size() < rows.size();
-            int won = write(taskType, kept, marker(now, chunkNo++), weights, targets, recount);
+            int won = write(taskType, kept, marker(now, chunkNo++), targets, recount);
             total += won;
             if (log.isDebugEnabled()) {
                 log.debug("promotion run {}: want {}, excluded {}, selected {}, kept {}, won {}, counted {}",
@@ -85,8 +83,8 @@ final class PromotionPass {
         if (excludedAny && room > 0) {
             // Targets lifted, holds kept: a paused partition is never promoted.
             List<TmTaskEntity> rows = select(taskType, targets.held(), room);
-            List<TmTaskEntity> kept = byWeight(rows, room, weights);
-            total += write(taskType, kept, marker(now, chunkNo), weights, targets, recount);
+            List<TmTaskEntity> kept = evenly(rows, room);
+            total += write(taskType, kept, marker(now, chunkNo), targets, recount);
             log.debug("promotion run 7: room {}, selected {}, kept {}", room, byPartition(rows), byPartition(kept));
         }
         return total;
@@ -115,17 +113,15 @@ final class PromotionPass {
     }
 
     /**
-     * Writes one chunk laid out by partition weight (2026-12-02): the rows are interleaved like the
-     * poller's page and inserted with {@code created_at} in that order, so the poller's oldest-first
+     * Writes one chunk laid out round-robin by partition (2026-12-02): the rows are interleaved and inserted with {@code created_at} in that order, so the poller's oldest-first
      * page already holds every partition in proportion instead of one partition's block.
      */
-    private int write(String taskType, List<TmTaskEntity> selected, Instant marker, PartitionWeights weights,
-                      PromotionTargets targets, Supplier<Map<String, Long>> recount) {
+    private int write(String taskType, List<TmTaskEntity> selected, Instant marker, PromotionTargets targets, Supplier<Map<String, Long>> recount) {
         if (selected.isEmpty()) {
             return 0;
         }
-        List<TmTaskEntity> rows = WeightedInterleave.order(selected, TmTaskEntity::getTaskType,
-                TmTaskEntity::getPartitionKey, weights);
+        List<TmTaskEntity> rows = PartitionInterleave.order(selected, TmTaskEntity::getTaskType,
+                TmTaskEntity::getPartitionKey);
         Integer result = tx.execute(status -> writer.write(taskType, rows, marker));
         int won = result == null ? 0 : result;
         if (won == rows.size()) {
@@ -163,15 +159,13 @@ final class PromotionPass {
     }
 
     /**
-     * Run 7's split: {@code limit} shared by weight among the partitions present in {@code rows};
+     * Run 7's split: {@code limit} shared equally among the partitions present in {@code rows};
      * a share a partition cannot use (too few of its rows were fetched) goes to the others.
      */
-    static List<TmTaskEntity> byWeight(List<TmTaskEntity> rows, int limit, PartitionWeights weights) {
-        Map<String, Double> w = new LinkedHashMap<>();
-        rows.forEach(r -> w.computeIfAbsent(r.getPartitionKey(),
-                p -> Math.max(0.01, weights.weight(r.getTaskType(), p))));
-        double sum = w.values().stream().mapToDouble(Double::doubleValue).sum();
-        List<TmTaskEntity> kept = keepUpTo(rows, limit, p -> (long) Math.ceil(limit * w.get(p) / sum));
+    static List<TmTaskEntity> evenly(List<TmTaskEntity> rows, int limit) {
+        long partitions = rows.stream().map(TmTaskEntity::getPartitionKey).distinct().count();
+        long share = partitions == 0 ? 0 : (long) Math.ceil((double) limit / partitions);
+        List<TmTaskEntity> kept = keepUpTo(rows, limit, p -> share);
         if (kept.size() < limit) {
             List<TmTaskEntity> rest = new ArrayList<>(rows);
             rest.removeAll(kept);

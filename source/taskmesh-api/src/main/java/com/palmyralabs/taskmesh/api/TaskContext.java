@@ -24,4 +24,17 @@ public interface TaskContext extends TaskInfo {
     ProgressReporter progress();
 
     ErrorLogger errorLogger();
+
+    /**
+     * Pressure readings on {@code channel} for this task's own partition (2026-12-04). A tier or
+     * queue mode that does not regulate discards them.
+     */
+    default Pressure pressure(int channel) {
+        return Pressure.NONE;
+    }
+
+    /** Pressure readings on {@code channel} for a named partition (e.g. when the task's ref carries none). */
+    default Pressure pressure(int channel, String partitionKey) {
+        return Pressure.NONE;
+    }
 }

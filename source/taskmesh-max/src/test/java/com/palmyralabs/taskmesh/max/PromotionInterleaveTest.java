@@ -15,7 +15,6 @@ import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import com.palmyralabs.taskmesh.api.PartitionWeights;
 import com.palmyralabs.taskmesh.api.TaskRef;
 import com.palmyralabs.taskmesh.max.repository.TmInFlightRepository;
 import com.palmyralabs.taskmesh.max.repository.TmTaskRepository;
@@ -61,13 +60,6 @@ class PromotionInterleaveTest {
         for (int i = 0; i < 20; i++) {
             ledger.enqueue(new TaskRef("I", "B-" + i, "B"));
         }
-        PartitionWeights equal = new PartitionWeights() {
-            @Override
-            public Map<String, Double> weighted(String taskType) {
-                return Map.of("A", 1.0, "B", 1.0);
-            }
-        };
-        promoter.setPartitionWeights(equal);
         promoter.promote("I", Instant.now().minusSeconds(1), 100);
 
         List<TaskRef> page = ledger.pullPending(Instant.now(), 10);

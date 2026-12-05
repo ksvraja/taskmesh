@@ -287,6 +287,28 @@ public interface TaskMeshEngine {
 
         private ExecutionLane executionLane;
 
+        /**
+         * Optional. The application's say over each claimed task before it runs (2026-12-04); see
+         * {@link com.palmyralabs.taskmesh.api.ClaimCheck}. {@code holdFloorPolicy} is the retry policy
+         * whose first backoff is the shortest hold (may be null). Default: everything runs.
+         */
+        public Builder claimCheck(com.palmyralabs.taskmesh.api.ClaimCheck claimCheck,
+                                  com.palmyralabs.taskmesh.api.RetryPolicy holdFloorPolicy) {
+            this.claimCheck = claimCheck;
+            this.holdFloorPolicy = holdFloorPolicy;
+            return this;
+        }
+
+        private com.palmyralabs.taskmesh.api.ClaimCheck claimCheck;
+        private com.palmyralabs.taskmesh.api.PressureSink pressureSink;
+
+        /** Optional. Receives every task's pressure readings (2026-12-04). Default: discarded. */
+        public Builder pressureSink(com.palmyralabs.taskmesh.api.PressureSink pressureSink) {
+            this.pressureSink = pressureSink;
+            return this;
+        }
+        private com.palmyralabs.taskmesh.api.RetryPolicy holdFloorPolicy;
+
         public TaskMeshEngine build() {
             Objects.requireNonNull(claimStrategy, "claimStrategy is required");
             Objects.requireNonNull(heartbeatStrategy, "heartbeatStrategy is required");
@@ -307,10 +329,13 @@ public interface TaskMeshEngine {
                         "taskTypes is required when processorRegistry() is supplied directly instead of processors()");
                 taskTypes = processors.stream().map(TaskProcessor::taskType).toList();
             }
-            return new TaskMeshEngineImpl(nodeInfoProvider, processorRegistry, taskTypes, claimStrategy, heartbeatStrategy,
-                    taskLedger, backlogPromoter, failureClassifier, pauseController, historyWriter, auditEventSink, incidentStore,
-                    metricsReporter, timeoutPolicy, payloadProviderFactory, schedulingConfig, transactionRunner,
-                    executionLane);
+            TaskMeshEngineImpl engine = new TaskMeshEngineImpl(nodeInfoProvider, processorRegistry, taskTypes,
+                    claimStrategy, heartbeatStrategy, taskLedger, backlogPromoter, failureClassifier, pauseController,
+                    historyWriter, auditEventSink, incidentStore, metricsReporter, timeoutPolicy, payloadProviderFactory,
+                    schedulingConfig, transactionRunner, executionLane);
+            engine.setClaimCheck(claimCheck, holdFloorPolicy);
+            engine.setPressureSink(pressureSink);
+            return engine;
         }
     }
 }

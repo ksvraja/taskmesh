@@ -37,6 +37,10 @@ class DefaultTaskContext implements TaskContext {
     private final ProgressReporter progressReporter;
     private final ErrorLogger errorLogger;
 
+    /** Where {@link #pressure} readings go (2026-12-04); set once, before the processor runs. */
+    private volatile com.palmyralabs.taskmesh.api.PressureSink pressureSink =
+            com.palmyralabs.taskmesh.api.PressureSink.NONE;
+
     private boolean payloadLoaded = false;
     private Object payload;
 
@@ -162,5 +166,19 @@ class DefaultTaskContext implements TaskContext {
     @Override
     public ErrorLogger errorLogger() {
         return errorLogger;
+    }
+
+    void setPressureSink(com.palmyralabs.taskmesh.api.PressureSink sink) {
+        this.pressureSink = sink == null ? com.palmyralabs.taskmesh.api.PressureSink.NONE : sink;
+    }
+
+    @Override
+    public com.palmyralabs.taskmesh.api.Pressure pressure(int channel) {
+        return pressureSink.bind(taskRef, channel, taskRef.partitionKey());
+    }
+
+    @Override
+    public com.palmyralabs.taskmesh.api.Pressure pressure(int channel, String partitionKey) {
+        return pressureSink.bind(taskRef, channel, partitionKey != null ? partitionKey : taskRef.partitionKey());
     }
 }

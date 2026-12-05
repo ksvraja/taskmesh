@@ -46,6 +46,15 @@ public interface ExecutionLane {
     long poll(Instant now, Predicate<TaskRef> submit);
 
     /**
+     * As {@link #poll(Instant, Predicate)}, and the lane may first remove queued tasks it should no
+     * longer run (a held partition's, 2026-12-04), reporting each to {@code dropped}. Their rows stay
+     * claimable in the store. Default: nothing is removed.
+     */
+    default long poll(Instant now, Predicate<TaskRef> submit, Consumer<TaskRef> dropped) {
+        return poll(now, submit);
+    }
+
+    /**
      * The engine is stopping: remove every queued task and report each to {@code dropped}. Their rows
      * stay claimable in the store, so nothing is lost.
      */

@@ -28,7 +28,7 @@ class PartitionedPollerTest {
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
 
     /** Claimable rows by partition, oldest first, plus a log of the queries made. */
-    static final class FakeTable implements PartitionedPoller.ClaimableSource {
+    static class FakeTable implements PartitionedPoller.ClaimableSource {
         final Map<String, List<TaskRef>> rows = new LinkedHashMap<>();
         final List<String> queries = new ArrayList<>();
 

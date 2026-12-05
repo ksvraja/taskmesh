@@ -121,11 +121,12 @@ public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, Ta
      */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE TmInFlightEntity f SET f.status = com.palmyralabs.taskmesh.simple.entity.TaskStatus.YIELDED, "
-            + "f.leaseExpiresAt = null, f.nextRetryAt = :now, f.updatedAt = :now "
+            + "f.leaseExpiresAt = null, f.nextRetryAt = :nextRetryAt, f.updatedAt = :now "
             + "WHERE f.taskType = :taskType AND f.taskId = :taskId AND f.nodeId = :nodeId "
             + "AND f.status = com.palmyralabs.taskmesh.simple.entity.TaskStatus.CLAIMED")
     int markYielded(@Param("taskType") String taskType, @Param("taskId") String taskId,
-                     @Param("nodeId") String nodeId, @Param("now") Instant now);
+                     @Param("nodeId") String nodeId, @Param("now") Instant now,
+                     @Param("nextRetryAt") Instant nextRetryAt);
 
     // ---- SimpleTaskLedger: single-node, no lease/affinity/reservation (infra-implementations.md Variant A) ----
 

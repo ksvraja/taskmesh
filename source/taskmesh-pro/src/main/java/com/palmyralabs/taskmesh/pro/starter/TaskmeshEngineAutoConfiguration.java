@@ -218,7 +218,10 @@ public class TaskmeshEngineAutoConfiguration {
             HeartbeatStrategy heartbeatStrategy, PauseController pauseController, HistoryWriter historyWriter,
             AuditEventSink auditEventSink, IncidentStore incidentStore, MetricsReporter metricsReporter,
             PayloadProviderFactory payloadProviderFactory, FailureClassifier failureClassifier,
-            @Qualifier("taskmeshTransactionTemplate") TransactionTemplate transactionTemplate) {
+            @Qualifier("taskmeshTransactionTemplate") TransactionTemplate transactionTemplate,
+            RetryPolicy retryPolicy,
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.ClaimCheck> claimCheck,
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PressureSink> pressureSink) {
         TaskMeshEngine engine = TaskMeshEngine.builder()
                 .transactionRunner(new SpringTransactionRunner(transactionTemplate))
                 .nodeInfoProvider(nodeInfoProvider)
@@ -245,6 +248,10 @@ public class TaskmeshEngineAutoConfiguration {
                         .pollMinMillis(properties.getPollMinMillis())
                         .pollMaxMillis(properties.getPollMaxMillis())
                         .build())
+                // Optional: the application's say over each claimed task (2026-12-04).
+                .claimCheck(claimCheck.getIfAvailable(() -> com.palmyralabs.taskmesh.api.ClaimCheck.NONE), retryPolicy)
+                // Optional: the application's own pressure sink (2026-12-04); this tier regulates nothing.
+                .pressureSink(pressureSink.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PressureSink.NONE))
                 .build();
         if (properties.isEnabled()) {
             engine.start();

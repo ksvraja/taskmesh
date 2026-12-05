@@ -5,7 +5,6 @@ import com.palmyralabs.taskmesh.max.repository.TmTaskRepository;
 
 import com.palmyralabs.taskmesh.api.BacklogPromoter;
 import com.palmyralabs.taskmesh.api.PartitionHoldFilter;
-import com.palmyralabs.taskmesh.api.PartitionWeights;
 import com.palmyralabs.taskmesh.api.TaskRef;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -60,7 +59,6 @@ public class JpaBacklogPromoter implements BacklogPromoter {
     /** Partitions whose backlog is held back (e.g. a paused Division). */
     private volatile PartitionHoldFilter holdFilter = PartitionHoldFilter.NONE;
     /** Weights: the running caps behind each partition's floor, and run 7's split. */
-    private volatile PartitionWeights partitionWeights = PartitionWeights.NONE;
 
     /**
      * @throws IllegalArgumentException if the watermarks are not a usable window — a zero or
@@ -100,10 +98,6 @@ public class JpaBacklogPromoter implements BacklogPromoter {
         this.pass = new PromotionPass(taskRepository, transactionTemplate, writer);
     }
 
-    /** Installs the consumer's partition weights; null restores {@code NONE}. */
-    public void setPartitionWeights(PartitionWeights partitionWeights) {
-        this.partitionWeights = partitionWeights == null ? PartitionWeights.NONE : partitionWeights;
-    }
 
     /** Installs the consumer's {@link PartitionHoldFilter}; null restores {@link PartitionHoldFilter#NONE}. */
     public void setPartitionHoldFilter(PartitionHoldFilter holdFilter) {
@@ -167,15 +161,14 @@ public class JpaBacklogPromoter implements BacklogPromoter {
             high = window.high();
         }
         taskLedger.drainRates().tick(System.nanoTime(), inFlight.keySet());
-        PartitionWeights weights = partitionWeights;
         double horizon = window != null ? window.highSeconds() : DEFAULT_HORIZON_SECONDS;
-        PromotionTargets targets = new PromotionTargets(taskType, inFlight, taskLedger.drainRates(), horizon, weights,
+        PromotionTargets targets = new PromotionTargets(taskType, inFlight, taskLedger.drainRates(), horizon,
                 held == null ? Set.of() : held);
         if (targets.counted() >= low) {
             return 0;
         }
         try {
-            return pass.run(taskType, targets, high, limit, weights, now,
+            return pass.run(taskType, targets, high, limit, now,
                     () -> transactionTemplate.execute(status -> taskLedger.countClaimableByPartition(now)));
         } catch (DataIntegrityViolationException lostRace) {
             // A peer inserted the same rows in the same instant: its rows stand. Swallowed because

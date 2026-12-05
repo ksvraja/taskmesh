@@ -68,6 +68,11 @@ final class PartitionedPoller {
         List<TaskRef> inPartition(Instant now, String partitionKey, int limit);
 
         List<TaskRef> excluding(Instant now, Collection<String> partitionKeys, int limit);
+
+        /** Whether a task's partition is held right now: such tasks leave the queue (2026-12-04). */
+        default boolean isHeld(TaskRef taskRef) {
+            return false;
+        }
     }
 
     /** One partition's drain measurement. */

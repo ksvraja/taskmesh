@@ -47,19 +47,9 @@ final class ProfileFactories {
                                         TmTaskRepository taskRepository, TmInFlightRepository inFlightRepository,
                                         TransactionTemplate transactionTemplate, NodeInfoProvider nodeInfoProvider, RetryPolicy retryPolicy,
                                         com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter) {
-        return claimStrategy(properties, taskRepository, inFlightRepository, transactionTemplate, nodeInfoProvider,
-                retryPolicy, holdFilter, com.palmyralabs.taskmesh.api.PartitionWeights.NONE);
-    }
-
-    static ClaimStrategy claimStrategy(TaskmeshProperties properties,
-                                        TmTaskRepository taskRepository, TmInFlightRepository inFlightRepository,
-                                        TransactionTemplate transactionTemplate, NodeInfoProvider nodeInfoProvider, RetryPolicy retryPolicy,
-                                        com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter,
-                                        com.palmyralabs.taskmesh.api.PartitionWeights weights) {
         PartitionedTaskLedger ledger = claimStrategyUnfiltered(properties, taskRepository, inFlightRepository,
                 transactionTemplate, nodeInfoProvider, retryPolicy);
         ledger.setPartitionHoldFilter(holdFilter);
-        ledger.setPartitionWeights(weights);
         return ledger;
     }
 
@@ -122,20 +112,6 @@ final class ProfileFactories {
         return promoter;
     }
 
-    /** As above, plus partition weights: the promoter then shares the window out by them. */
-    static BacklogPromoter backlogPromoter(TaskmeshProperties properties, TmTaskRepository taskRepository,
-                                            TmInFlightRepository inFlightRepository, TransactionTemplate transactionTemplate,
-                                            ClaimStrategy claimStrategy, NodeInfoProvider nodeInfoProvider,
-                                            com.palmyralabs.taskmesh.api.PartitionHoldFilter holdFilter,
-                                            com.palmyralabs.taskmesh.api.PartitionWeights weights) {
-        BacklogPromoter promoter = backlogPromoter(properties, taskRepository, inFlightRepository, transactionTemplate,
-                claimStrategy, nodeInfoProvider, holdFilter);
-        if (promoter instanceof JpaBacklogPromoter throttled) {
-            throttled.setPartitionWeights(weights);
-        }
-        return promoter;
-    }
-
     private static BacklogPromoter backlogPromoterUnfiltered(TaskmeshProperties properties, TmTaskRepository taskRepository,
                                             TmInFlightRepository inFlightRepository, TransactionTemplate transactionTemplate,
                                             ClaimStrategy claimStrategy, NodeInfoProvider nodeInfoProvider) {
@@ -194,13 +170,31 @@ final class ProfileFactories {
         var lane = new com.palmyralabs.taskmesh.max.lane.PartitionedLane((PartitionedTaskLedger) claimStrategy,
                 properties.getQueueCapacity(), properties.getWorkerPoolSize(), properties.getPollMinMillis(),
                 pollMax, partition.getMinAllotment(), partition.getInitialAllotment(), nodeInfoProvider.nodeId());
-        var target = new com.palmyralabs.taskmesh.max.lane.TargetStepPolicy(partition.getTargetFraction(),
-                partition.getDeadBand(), com.palmyralabs.taskmesh.max.lane.AllotmentGrowth.gap(partition.getGrowthGain()),
-                com.palmyralabs.taskmesh.max.lane.AllotmentReduction.ratio());
-        lane.setStepPolicy(partition.getStepHistoryWeight() > 0
-                ? new com.palmyralabs.taskmesh.max.lane.SmoothedStepPolicy(target, partition.getStepHistoryWeight())
-                : target);
+        lane.setCycleSeconds(properties.getPressure().getTickSeconds());
         return lane;
+    }
+
+    /** The pressure engine's settings from {@code taskmesh.pressure.*} (2026-12-04). */
+    static com.palmyralabs.taskmesh.max.pressure.PressureSettings pressureSettings(TaskmeshProperties properties) {
+        var p = properties.getPressure();
+        java.util.Map<Integer, com.palmyralabs.taskmesh.max.pressure.PressureSettings.Channel> channels = new java.util.TreeMap<>();
+        p.getChannels().forEach((n, c) -> {
+            if (c.getBand() == null || c.getBand().isBlank()) {
+                throw new IllegalArgumentException("taskmesh.pressure.channels." + n + ".band is required (low-high)");
+            }
+            var scope = com.palmyralabs.taskmesh.max.pressure.PressureSettings.Scope.valueOf(
+                    (c.getScope() == null ? "PARTITION" : c.getScope()).trim().toUpperCase(java.util.Locale.ROOT));
+            channels.put(n, new com.palmyralabs.taskmesh.max.pressure.PressureSettings.Channel(scope,
+                    com.palmyralabs.taskmesh.api.PressureBand.parse(c.getBand()), c.isSizeNorm(), c.getUsage()));
+        });
+        return new com.palmyralabs.taskmesh.max.pressure.PressureSettings(p.getSlowestKept(), p.getBlockSeconds(),
+                p.getMinBlockReadings(), p.getBlocksKept(), p.getAlpha(), p.getValidSeconds(), p.getSilentSeconds(),
+                p.getFadeMinutes(), p.getFailingShare(), p.getFailureFloorFactor(),
+                p.getTickSeconds(), java.util.Map.copyOf(channels));
+    }
+
+    static com.palmyralabs.taskmesh.max.pressure.PressureModel pressureModel(TaskmeshProperties properties) {
+        return com.palmyralabs.taskmesh.max.pressure.CurvedPressureModel.tuned(properties.getPressure().getCurved().getSpec());
     }
 
     /** The throttled promoter's fixed tick: it counts tm_in_flight this often and promotes below low. */

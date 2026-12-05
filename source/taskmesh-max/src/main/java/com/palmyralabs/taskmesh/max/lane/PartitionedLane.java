@@ -25,7 +25,7 @@ import lombok.extern.slf4j.Slf4j;
  * everything partition-specific is here.
  */
 @Slf4j
-public final class PartitionedLane implements ExecutionLane, PartitionAllotments {
+public final class PartitionedLane implements ExecutionLane, com.palmyralabs.taskmesh.max.pressure.SteeredLane {
 
     /**
      * A partition's allotment when first seen (and after every restart), unless
@@ -38,11 +38,13 @@ public final class PartitionedLane implements ExecutionLane, PartitionAllotments
 
     private final PartitionedExecutionQueue queue;
     private final PartitionedPoller poller;
+    private final PartitionedPoller.ClaimableSource source;
     private final int maxPool;
     private final String nodeId;
     private volatile IntSupplier currentPool;
     private volatile IntConsumer resizePool;
-    private volatile AllotmentStepPolicy stepPolicy = TargetStepPolicy.defaults();
+    /** The pressure engine's node-wide ceiling ({@link Integer#MAX_VALUE}: none). */
+    private volatile int ceiling = Integer.MAX_VALUE;
 
     /**
      * @param depth         the queue's depth, per partition and in total
@@ -64,6 +66,11 @@ public final class PartitionedLane implements ExecutionLane, PartitionAllotments
             public List<TaskRef> excluding(Instant now, Collection<String> partitionKeys, int limit) {
                 return ledger.pullPendingExcludingPartitions(now, partitionKeys, limit);
             }
+
+            @Override
+            public boolean isHeld(TaskRef taskRef) {
+                return ledger.isHeld(taskRef);
+            }
         }, depth, maxPool, pollMinMillis, pollMaxMillis, minAllotment, initialAllotment, nodeId);
     }
 
@@ -76,6 +83,7 @@ public final class PartitionedLane implements ExecutionLane, PartitionAllotments
                     long pollMaxMillis, int minAllotment, int initialAllotment, String nodeId) {
         this.maxPool = Math.max(1, maxPool);
         this.nodeId = nodeId;
+        this.source = source;
         this.queue = new PartitionedExecutionQueue(depth, initialAllotment, this.maxPool, minAllotment);
         this.poller = new PartitionedPoller(queue, source, COLD_TASK_SECONDS, 2.0 * pollMaxMillis / 1000.0,
                 pollMinMillis, pollMaxMillis, nodeId);
@@ -109,6 +117,21 @@ public final class PartitionedLane implements ExecutionLane, PartitionAllotments
 
     @Override
     public long poll(Instant now, Predicate<TaskRef> submit) {
+        return poll(now, submit, dropped -> { });
+    }
+
+    /**
+     * Drops the queued tasks of held partitions first (2026-12-04): a partition paused after its
+     * tasks were queued must not run them. They were never claimed, so nothing is charged and their
+     * rows wait in the store; the poller does not pull them again while the hold lasts.
+     */
+    @Override
+    public long poll(Instant now, Predicate<TaskRef> submit, Consumer<TaskRef> dropped) {
+        List<PartitionedTask> held = queue.removeQueuedIf(source::isHeld);
+        if (!held.isEmpty()) {
+            held.forEach(task -> dropped.accept(task.taskRef()));
+            log.info("dropped {} queued tasks of held partitions on node {}", held.size(), nodeId);
+        }
         return poller.poll(now, System.nanoTime(), submit);
     }
 
@@ -117,51 +140,81 @@ public final class PartitionedLane implements ExecutionLane, PartitionAllotments
         queue.clearQueued().forEach(task -> dropped.accept(task.taskRef()));
     }
 
-    // ------------------------------------------------------------------ PartitionAllotments
+    // ------------------------------------------------------------------ SteeredLane (2026-12-04)
 
     @Override
-    public void apply(Map<String, AllotmentDecision> decisions, int poolCeiling) {
-        Map<String, Integer> steps = new java.util.HashMap<>();
-        decisions.forEach((key, d) -> steps.put(key, switch (d) {
-            case GROW -> 1;
-            case SHRINK -> -1;
-            case HOLD -> 0;
-        }));
-        applySteps(steps, poolCeiling);
+    public int allotment(String partitionKey) {
+        return queue.allotment(partitionKey);
     }
 
     @Override
-    public void applySignals(Map<String, PartitionSignal> signals, int poolCeiling) {
-        AllotmentStepPolicy policy = stepPolicy;
-        Map<String, Integer> allotments = new java.util.HashMap<>();
-        queue.snapshot().forEach(p -> allotments.put(p.partitionKey(), p.allotment()));
-        Map<String, Integer> steps = new java.util.HashMap<>();
-        signals.forEach((key, s) -> steps.put(key,
-                policy.step(key, s, allotments.getOrDefault(key, queue.initialAllotment()))));
-        applySteps(steps, poolCeiling);
-        if (log.isDebugEnabled()) {
-            log.debug("partition steps {}", new java.util.TreeMap<>(steps));
+    public int active(String partitionKey) {
+        return queue.active(partitionKey);
+    }
+
+    @Override
+    public int activeTotal() {
+        return queue.activeTotal();
+    }
+
+    @Override
+    public int currentPool() {
+        IntSupplier current = currentPool;
+        return current != null ? current.getAsInt() : 0;
+    }
+
+    @Override
+    public int maxPool() {
+        return maxPool;
+    }
+
+    @Override
+    public int minAllotment() {
+        return queue.minAllotment();
+    }
+
+    @Override
+    public void stepAllotment(String partitionKey, int step) {
+        queue.stepOne(partitionKey, step, Math.min(maxPool, ceiling));
+    }
+
+    @Override
+    public boolean saturated(String partitionKey) {
+        return queue.saturated(partitionKey);
+    }
+
+    @Override
+    public int growthRoom(String partitionKey) {
+        return queue.growthRoom(partitionKey, Math.min(maxPool, ceiling));
+    }
+
+    @Override
+    public void setCeiling(int ceiling) {
+        this.ceiling = ceiling;
+        if (ceiling < currentPool()) {
+            cycle();     // a ceiling below the pool cuts it at once
         }
     }
 
-    /** Replaces the step policy {@link #applySignals} uses. Default: {@link TargetStepPolicy#defaults()}. */
-    public void setStepPolicy(AllotmentStepPolicy stepPolicy) {
-        this.stepPolicy = java.util.Objects.requireNonNull(stepPolicy);
+    /** Sets the live window to about 30 s of the pressure timer's tick. */
+    public void setCycleSeconds(long seconds) {
+        queue.setLiveCycles((int) Math.max(1, (30 + Math.max(1, seconds) - 1) / Math.max(1, seconds)));
     }
 
-    private void applySteps(Map<String, Integer> steps, int poolCeiling) {
-        IntSupplier current = currentPool;
+    @Override
+    public synchronized void cycle() {
         IntConsumer resize = resizePool;
-        int before = current != null ? current.getAsInt() : 0;
-        int next = queue.applyCycle(steps, poolCeiling, before, maxPool);
+        int before = currentPool();
+        int c = ceiling;
+        int next = queue.applyCycle(Map.of(), c, before, maxPool);
         if (resize != null && next != before) {
             resize.accept(next);
             log.info("taskmesh partitioned pool {} -> {} on node {} (ceiling {})", before, next, nodeId,
-                    poolCeiling == Integer.MAX_VALUE ? "none" : poolCeiling);
+                    c == Integer.MAX_VALUE ? "none" : c);
         }
     }
 
-    @Override
+    /** Every partition: allotment, running, queued, taken, live. */
     public List<PartitionSnapshot> snapshot() {
         return queue.snapshot();
     }

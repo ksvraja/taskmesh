@@ -41,24 +41,6 @@ import java.util.List;
 public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, TaskId>, TmInFlightOrderedInsert {
 
     /**
-     * Defers a retry of a held partition: only {@code next_retry_at} (and {@code updated_at})
-     * move. Eligible exactly when {@link #claim} would take a {@code RELEASED} row for this
-     * node, and only while {@code retry_count} is still the value the caller read — so a
-     * concurrent claim on another node wins and this changes nothing.
-     */
-    @Modifying(clearAutomatically = true, flushAutomatically = true)
-    @Query("UPDATE TmInFlightEntity f SET f.nextRetryAt = :nextRetryAt, f.updatedAt = :now "
-            + "WHERE f.taskType = :taskType AND f.taskId = :taskId "
-            + "AND f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.RELEASED "
-            + "AND f.retryCount = :retryCount "
-            + "AND ((f.nodeId = :nodeId AND f.updatedAt >= :affinityCutoff) "
-            + "     OR f.updatedAt IS NULL OR f.updatedAt < :affinityCutoff)")
-    int deferRetry(@Param("taskType") String taskType, @Param("taskId") String taskId,
-                   @Param("nodeId") String nodeId, @Param("retryCount") int retryCount,
-                   @Param("nextRetryAt") java.time.Instant nextRetryAt, @Param("now") java.time.Instant now,
-                   @Param("affinityCutoff") java.time.Instant affinityCutoff);
-
-    /**
      * Atomic claim. Eligibility (the {@code WHERE ... AND (...)} block) mirrors
      * {@link #findClaimable} exactly. {@code reclaimCutoff} appears only in the
      * {@code claimed_at} refresh {@code CASE} (write-minimization), never in
@@ -124,57 +106,51 @@ public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, Ta
             + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.RELEASED  AND (f.updatedAt IS NULL OR f.updatedAt < :affinityCutoff)) "
             + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED   AND f.updatedAt < :claimTimeoutCutoff)" + ")";
 
+    /**
+     * Rows of held partitions are not claimable (2026-12-04): {@code :held} holds
+     * {@code taskType|partitionKey} pairs, never empty ({@link #NOTHING_HELD} when nothing is).
+     * Scoped by task type, because one partition key may be held for one type and not another.
+     */
+    String NOT_HELD = " AND CONCAT(f.taskType, '|', f.partitionKey) NOT IN :held";
+
+    /** {@code :held} when nothing is held: a bare separator, which no real pair can equal, and an empty IN list is not portable. */
+    java.util.Set<String> NOTHING_HELD = java.util.Set.of("|");
+
     @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
-            + CLAIMABLE_WHERE + " ORDER BY f.nextRetryAt ASC, f.createdAt ASC")
+            + CLAIMABLE_WHERE + NOT_HELD + " ORDER BY f.nextRetryAt ASC, f.createdAt ASC")
     List<TaskRef> findClaimable(@Param("nodeId") String nodeId,
                                  @Param("now") Instant now, @Param("reservationCutoff") Instant reservationCutoff,
                                  @Param("affinityCutoff") Instant affinityCutoff,
-                                 @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff, Pageable pageable);
-
-    /**
-     * {@link #findClaimable} without one task type's partitions that are at their running cap
-     * (2026-12-01), so a poll page is not spent on rows that could not run.
-     */
-    @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
-            + CLAIMABLE_WHERE + " AND NOT (f.taskType = :cappedType AND f.partitionKey IN :capped)"
-            + " ORDER BY f.nextRetryAt ASC, f.createdAt ASC")
-    List<TaskRef> findClaimableExcluding(@Param("nodeId") String nodeId,
-                                 @Param("now") Instant now, @Param("reservationCutoff") Instant reservationCutoff,
-                                 @Param("affinityCutoff") Instant affinityCutoff,
                                  @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff,
-                                 @Param("cappedType") String cappedType,
-                                 @Param("capped") java.util.Collection<String> capped, Pageable pageable);
+                                 @Param("held") java.util.Collection<String> held, Pageable pageable);
 
     /**
      * {@link #findClaimable} for one partition (2026-12-03): the partitioned poller's dedicated query.
      * Same eligibility block, same order.
      */
     @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
-            + CLAIMABLE_WHERE + " AND f.partitionKey = :partitionKey"
+            + CLAIMABLE_WHERE + NOT_HELD + " AND f.partitionKey = :partitionKey"
             + " ORDER BY f.nextRetryAt ASC, f.createdAt ASC")
     List<TaskRef> findClaimableInPartition(@Param("nodeId") String nodeId,
                                  @Param("now") Instant now, @Param("reservationCutoff") Instant reservationCutoff,
                                  @Param("affinityCutoff") Instant affinityCutoff,
                                  @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff,
-                                 @Param("partitionKey") String partitionKey, Pageable pageable);
+                                 @Param("partitionKey") String partitionKey,
+                                 @Param("held") java.util.Collection<String> held, Pageable pageable);
 
     /**
      * {@link #findClaimable} without the given partitions, of every task type (2026-12-03): the
      * partitioned poller's query for everything else, which also finds partitions it has not seen.
      */
     @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
-            + CLAIMABLE_WHERE + " AND f.partitionKey NOT IN :excluded"
+            + CLAIMABLE_WHERE + NOT_HELD + " AND f.partitionKey NOT IN :excluded"
             + " ORDER BY f.nextRetryAt ASC, f.createdAt ASC")
     List<TaskRef> findClaimableNotInPartitions(@Param("nodeId") String nodeId,
                                  @Param("now") Instant now, @Param("reservationCutoff") Instant reservationCutoff,
                                  @Param("affinityCutoff") Instant affinityCutoff,
                                  @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff,
-                                 @Param("excluded") java.util.Collection<String> excluded, Pageable pageable);
-
-    /** This node's running (CLAIMED) tasks (2026-12-01) — at most its pool size. */
-    @Query("SELECT new com.palmyralabs.taskmesh.api.TaskRef(f.taskType, f.taskId, f.partitionKey) FROM TmInFlightEntity f "
-            + "WHERE f.nodeId = :nodeId AND f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED")
-    List<TaskRef> findRunning(@Param("nodeId") String nodeId);
+                                 @Param("excluded") java.util.Collection<String> excluded,
+                                 @Param("held") java.util.Collection<String> held, Pageable pageable);
 
     /** Retryable release — keeps the row (RELEASED, node_id retained) for the affinity window. */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
@@ -195,11 +171,12 @@ public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, Ta
      */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query("UPDATE TmInFlightEntity f SET f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.YIELDED, "
-            + "f.leaseExpiresAt = null, f.nextRetryAt = :now, f.updatedAt = :now "
+            + "f.leaseExpiresAt = null, f.nextRetryAt = :nextRetryAt, f.updatedAt = :now "
             + "WHERE f.taskType = :taskType AND f.taskId = :taskId AND f.nodeId = :nodeId "
             + "AND f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED")
     int markYielded(@Param("taskType") String taskType, @Param("taskId") String taskId,
-                     @Param("nodeId") String nodeId, @Param("now") Instant now);
+                     @Param("nodeId") String nodeId, @Param("now") Instant now,
+                     @Param("nextRetryAt") Instant nextRetryAt);
 
     /** Terminal release (COMPLETED/FAILED, including exhaustion) — fenced delete; the hot row's job is done. */
     @Modifying(clearAutomatically = true, flushAutomatically = true)
@@ -309,18 +286,20 @@ public interface TmInFlightRepository extends JpaRepository<TmInFlightEntity, Ta
             + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.RELEASED  AND f.nodeId = :nodeId AND f.updatedAt >= :affinityCutoff) "
             + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.RELEASED  AND (f.updatedAt IS NULL OR f.updatedAt < :affinityCutoff)) "
             + "  OR (f.status = com.palmyralabs.taskmesh.max.entity.TaskStatus.CLAIMED   AND f.updatedAt < :claimTimeoutCutoff)"
-            + ")")
+            + ")" + NOT_HELD)
     long countClaimable(@Param("nodeId") String nodeId, @Param("now") Instant now,
                          @Param("reservationCutoff") Instant reservationCutoff,
                          @Param("affinityCutoff") Instant affinityCutoff,
-                         @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff);
+                         @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff,
+                         @Param("held") java.util.Collection<String> held);
 
     /** {@link #countClaimable} per task type and partition (2026-12-02): {@code [taskType, partitionKey, count]}. */
     @Query("SELECT f.taskType, f.partitionKey, COUNT(f) FROM TmInFlightEntity f " + CLAIMABLE_WHERE
-            + " GROUP BY f.taskType, f.partitionKey")
+            + NOT_HELD + " GROUP BY f.taskType, f.partitionKey")
     List<Object[]> countClaimableByPartition(@Param("nodeId") String nodeId, @Param("now") Instant now,
                                              @Param("reservationCutoff") Instant reservationCutoff,
                                              @Param("affinityCutoff") Instant affinityCutoff,
-                                             @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff);
+                                             @Param("claimTimeoutCutoff") Instant claimTimeoutCutoff,
+                                             @Param("held") java.util.Collection<String> held);
 
 }

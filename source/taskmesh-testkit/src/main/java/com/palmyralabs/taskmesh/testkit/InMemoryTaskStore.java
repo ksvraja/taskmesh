@@ -211,7 +211,8 @@ public class InMemoryTaskStore {
                 // the claim that picks it back up knows not to bill it.
                 row.status = Status.YIELDED;
                 row.nodeId = null;
-                row.nextRetryAt = null;
+                // A ClaimCheck hold names when it is claimable again (2026-12-04); a plain yield is at once.
+                row.nextRetryAt = request.notBefore();
                 yield ReleaseOutcome.OK;
             }
         };

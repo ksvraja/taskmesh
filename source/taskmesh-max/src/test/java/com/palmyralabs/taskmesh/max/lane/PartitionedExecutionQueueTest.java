@@ -388,4 +388,20 @@ class PartitionedExecutionQueueTest {
         q.applyCycle(Map.of("A", -1), Integer.MAX_VALUE, 4, 64);
         assertEquals(4, of(q, "A").allotment(), "never shrinks below it");
     }
+
+    @Test
+    void aSingleStepGrowsOnlyASaturatedPartitionAndCutsAtOnce() throws Exception {
+        PartitionedExecutionQueue q = new PartitionedExecutionQueue(100, 2, 64);
+        assertEquals(2, q.stepOne("A", 1, 64), "not seen yet, not saturated: no growth");
+        fill(q, "A", 4);
+        Worker w1 = new Worker(q);
+        Worker w2 = new Worker(q);
+        w1.take();
+        w2.take();
+        assertEquals(3, q.stepOne("A", 1, 64), "filled its allotment: grows");
+        assertEquals(3, q.stepOne("A", 1, 64), "must fill the new allotment first");
+        assertEquals(2, q.stepOne("A", -5, 64), "a cut stops at the minimum");
+        w1.finish();
+        w2.finish();
+    }
 }

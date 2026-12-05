@@ -1,5 +1,7 @@
 package com.palmyralabs.taskmesh.max.starter;
 
+import com.palmyralabs.taskmesh.max.PartitionedTaskLedger;
+
 import com.palmyralabs.taskmesh.max.SpringTransactionRunner;
 import com.palmyralabs.taskmesh.api.AuditEventSink;
 import com.palmyralabs.taskmesh.api.BacklogPromoter;
@@ -73,6 +75,13 @@ import java.util.List;
 @Slf4j
 public class TaskmeshEngineAutoConfiguration {
 
+    /** Unset {@code taskmesh.queue-mode} / {@code backlog-promotion} read {@code PARTITIONED} / {@code THROTTLED} on max (2026-12-05; {@link MaxDefaults}). */
+    @Bean
+    static org.springframework.beans.factory.config.BeanPostProcessor taskmeshMaxDefaults(
+            org.springframework.core.env.Environment environment) {
+        return new MaxDefaults(environment);
+    }
+
     @Bean
     @ConditionalOnMissingBean
     public NodeInfoProvider nodeInfoProvider(TaskmeshProperties properties) {
@@ -133,15 +142,12 @@ public class TaskmeshEngineAutoConfiguration {
     public ClaimStrategy claimStrategy(TaskmeshProperties properties, TmTaskRepository taskRepository,
             TmInFlightRepository inFlightRepository, @Qualifier("taskmeshTransactionTemplate") TransactionTemplate transactionTemplate,
             NodeInfoProvider nodeInfoProvider, RetryPolicy retryPolicy,
-            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionHoldFilter> holdFilter,
-            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionWeights> weights) {
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionHoldFilter> holdFilter) {
         // Optional: a consumer that holds partitions (e.g. paused Divisions) supplies a
         // PartitionHoldFilter bean; the ledger then defers those partitions' retries at claim time.
-        // Optional too: PartitionWeights, by which the poll result is interleaved.
         return ProfileFactories.claimStrategy(properties, taskRepository, inFlightRepository,
                 transactionTemplate, nodeInfoProvider, retryPolicy,
-                holdFilter.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE),
-                weights.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionWeights.NONE));
+                holdFilter.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE));
     }
 
     /**
@@ -158,7 +164,7 @@ public class TaskmeshEngineAutoConfiguration {
     }
 
     /**
-     * Selected by {@code taskmesh.backlog-promotion}, defaulting to {@code EAGER}
+     * Selected by {@code taskmesh.backlog-promotion}, defaulting on max to {@code THROTTLED} ({@link MaxDefaults}); {@code EAGER} is
      * ({@link NoopBacklogPromoter}) — this tier's {@code enqueue()} only writes
      * {@code tm_task}, so Noop's {@code onEnqueue} creates the hot row immediately
      * here (reproducing the eager-pair behavior), unlike taskmesh-simple/-pro where
@@ -172,15 +178,12 @@ public class TaskmeshEngineAutoConfiguration {
             TmInFlightRepository inFlightRepository, @Qualifier("claimStrategy") ClaimStrategy claimStrategy,
             NodeInfoProvider nodeInfoProvider,
             @Qualifier("taskmeshTransactionTemplate") TransactionTemplate transactionTemplate,
-            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionHoldFilter> holdFilter,
-            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionWeights> weights) {
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionHoldFilter> holdFilter) {
         // Optional: a consumer that holds partitions back (e.g. paused Divisions) supplies a
-        // PartitionHoldFilter bean; without one, everything is promoted as before. With
-        // PartitionWeights, the window is shared out by partition weight.
+        // PartitionHoldFilter bean; without one, everything is promoted as before.
         return ProfileFactories.backlogPromoter(properties, taskRepository, inFlightRepository,
                 transactionTemplate, claimStrategy, nodeInfoProvider,
-                holdFilter.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE),
-                weights.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionWeights.NONE));
+                holdFilter.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PartitionHoldFilter.NONE));
     }
 
     @Bean
@@ -238,16 +241,39 @@ public class TaskmeshEngineAutoConfiguration {
     }
 
     /**
-     * The partitioned lane (2026-12-03), only with {@code taskmesh.queue-mode: PARTITIONED}. Also the
-     * consumer's {@link com.palmyralabs.taskmesh.max.lane.PartitionAllotments}: inject that type to
-     * steer allotments and the pool each measurement cycle.
+     * The partitioned lane (2026-12-03), only with {@code taskmesh.queue-mode: PARTITIONED}. Its
+     * allotments and pool are steered by the {@link com.palmyralabs.taskmesh.max.pressure.PressureEngine}.
      */
     @Bean
     @ConditionalOnMissingBean
-    @ConditionalOnProperty(prefix = "taskmesh", name = "queue-mode", havingValue = "PARTITIONED")
+    @ConditionalOnProperty(prefix = "taskmesh", name = "queue-mode", havingValue = "PARTITIONED", matchIfMissing = true)
     public com.palmyralabs.taskmesh.max.lane.PartitionedLane partitionedLane(TaskmeshProperties properties,
             @Qualifier("claimStrategy") ClaimStrategy claimStrategy, NodeInfoProvider nodeInfoProvider) {
         return ProfileFactories.executionLane(properties, claimStrategy, nodeInfoProvider);
+    }
+
+    /**
+     * The pressure engine (2026-12-04), with the partitioned lane only: it receives every task's
+     * pressure readings and steers the lane. The application's {@code PressureBands} bean, if any,
+     * overrides the configured bands per partition; its {@code PartitionLoadScale} bean, if any, scales this
+     * node's load to the partition's for the usage-mode detector (observed only).
+     */
+    @Bean(destroyMethod = "close")
+    @ConditionalOnMissingBean
+    @ConditionalOnProperty(prefix = "taskmesh", name = "queue-mode", havingValue = "PARTITIONED", matchIfMissing = true)
+    public com.palmyralabs.taskmesh.max.pressure.PressureEngine pressureEngine(TaskmeshProperties properties,
+            com.palmyralabs.taskmesh.max.lane.PartitionedLane lane, NodeInfoProvider nodeInfoProvider,
+            @Qualifier("claimStrategy") ClaimStrategy claimStrategy,
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PressureBands> bands,
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.PartitionLoadScale> loadScale) {
+        var engine = new com.palmyralabs.taskmesh.max.pressure.PressureEngine(ProfileFactories.pressureSettings(properties),
+                lane, ProfileFactories.pressureModel(properties), nodeInfoProvider.nodeId());
+        engine.setBands(bands.getIfAvailable(() -> com.palmyralabs.taskmesh.api.PressureBands.NONE));
+        loadScale.ifAvailable(s -> engine.setInFlightScale(s::scale));
+        if (claimStrategy instanceof PartitionedTaskLedger ledger) {
+            engine.setHeld(ledger::heldPartitionKeys);
+        }
+        return engine;
     }
 
     @Bean(destroyMethod = "stop")
@@ -259,8 +285,15 @@ public class TaskmeshEngineAutoConfiguration {
             AuditEventSink auditEventSink, IncidentStore incidentStore, MetricsReporter metricsReporter,
             PayloadProviderFactory payloadProviderFactory, FailureClassifier failureClassifier,
             @Qualifier("taskmeshTransactionTemplate") TransactionTemplate transactionTemplate,
-            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.max.lane.PartitionedLane> laneProvider) {
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.max.lane.PartitionedLane> laneProvider,
+            RetryPolicy retryPolicy,
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.api.ClaimCheck> claimCheck,
+            org.springframework.beans.factory.ObjectProvider<com.palmyralabs.taskmesh.max.pressure.PressureEngine> pressureEngine) {
         com.palmyralabs.taskmesh.max.lane.PartitionedLane lane = laneProvider.getIfAvailable();
+        com.palmyralabs.taskmesh.max.pressure.PressureEngine pressure = lane == null ? null : pressureEngine.getIfAvailable();
+        // The partitioned lane's pressure engine takes the readings; with FIFO they go nowhere (2026-12-05).
+        com.palmyralabs.taskmesh.api.PressureSink sink = pressure != null ? pressure.sink()
+                : com.palmyralabs.taskmesh.api.PressureSink.NONE;
         TaskMeshEngine engine = TaskMeshEngine.builder()
                 .executionLane(lane)
                 .transactionRunner(new SpringTransactionRunner(transactionTemplate))
@@ -278,9 +311,19 @@ public class TaskmeshEngineAutoConfiguration {
                 .failureClassifier(failureClassifier)
                 .payloadProviderFactory(payloadProviderFactory)
                 .schedulingConfig(ProfileFactories.schedulingConfig(properties))
+                // Optional: the application's say over each claimed task (2026-12-04).
+                .claimCheck(claimCheck.getIfAvailable(() -> com.palmyralabs.taskmesh.api.ClaimCheck.NONE), retryPolicy)
+                .pressureSink(sink)
                 .build();
+        if (claimStrategy instanceof PartitionedTaskLedger ledger) {
+            // The hold filter is asked per task type: the poller excludes held partitions of these.
+            ledger.setTaskTypes(processors.stream().map(TaskProcessor::taskType).toList());
+        }
         if (lane != null) {
             lane.bindPool(engine::currentPoolSize, engine::adjustPoolSize);
+        }
+        if (pressure != null && properties.isEnabled()) {
+            pressure.start();
         }
         if (properties.isEnabled()) {
             engine.start();

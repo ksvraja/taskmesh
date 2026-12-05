@@ -16,7 +16,6 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import com.palmyralabs.taskmesh.api.ClaimOutcome;
-import com.palmyralabs.taskmesh.api.PartitionWeights;
 import com.palmyralabs.taskmesh.api.ReleaseRequest;
 import com.palmyralabs.taskmesh.api.TaskRef;
 import com.palmyralabs.taskmesh.max.repository.TmInFlightRepository;
@@ -88,51 +87,5 @@ class PartitionedTaskLedgerDrainTest {
         long fullPages = pageSizes.stream().filter(n -> n == PAGE).count();
         System.out.println("[D1] cycles=" + cycles + " pages=" + pageSizes);
         assertTrue(fullPages >= pageSizes.size() - 1, "every page but the last is full: " + pageSizes);
-    }
-
-    /**
-     * D2: the slow partition's tail (capped at 2, one completion every third cycle) drains while the
-     * others' pages stay full — the crowded-page fix under draining.
-     */
-    @Test
-    void d2SlowTailDrainsWithoutStarvingTheOthers() {
-        enqueue("SLOW", 10);
-        promoter.promote("D", Instant.now().minusSeconds(20), 10);     // older: sorts first
-        enqueue("FAST", 40);
-        promoter.promote("D", Instant.now().minusSeconds(10), 40);
-        ledger.setPartitionWeights(new PartitionWeights() {
-            @Override
-            public int maxRunning(String taskType, String partitionKey) {
-                return "SLOW".equals(partitionKey) ? 2 : Integer.MAX_VALUE;
-            }
-        });
-        List<TaskRef> slowRunning = new ArrayList<>();
-        List<Long> fastPerPage = new ArrayList<>();
-        int cycles = 0;
-        while ((hot("SLOW") > 0 || hot("FAST") > 0) && cycles < 100) {
-            List<TaskRef> page = ledger.pullPending(Instant.now(), PAGE);
-            if (hot("FAST") > 0) {
-                fastPerPage.add(count(page, "FAST"));
-            }
-            for (TaskRef r : page) {
-                if (slowRunning.contains(r) || ledger.claim(r) != ClaimOutcome.WON) {
-                    continue;
-                }
-                if ("SLOW".equals(r.partitionKey())) {
-                    slowRunning.add(r);
-                } else {
-                    ledger.release(r, ReleaseRequest.completed());
-                }
-            }
-            if (cycles % 3 == 2 && !slowRunning.isEmpty()) {
-                ledger.release(slowRunning.remove(0), ReleaseRequest.completed());
-            }
-            cycles++;
-        }
-        System.out.println("[D2] cycles=" + cycles + " fastPerPage=" + fastPerPage);
-        assertEquals(0, hot("SLOW"), "the slow tail drained");
-        assertEquals(0, hot("FAST"));
-        assertTrue(fastPerPage.subList(0, fastPerPage.size() - 1).stream().allMatch(n -> n >= PAGE - 2),
-                "the fast partition fills the page beside the 2 slow slots: " + fastPerPage);
     }
 }

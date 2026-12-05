@@ -1,6 +1,17 @@
 package com.palmyralabs.taskmesh.api;
 
-public record ReleaseRequest(TerminalDisposition disposition, String reasonCode, String errorSummary) {
+import java.time.Instant;
+
+/**
+ * @param notBefore for a {@code YIELD} only: when the row is claimable again. Null means at once
+ *                  (an ordinary yield); a {@link ClaimCheck} hold sets it (2026-12-04).
+ */
+public record ReleaseRequest(TerminalDisposition disposition, String reasonCode, String errorSummary,
+                             Instant notBefore) {
+
+    public ReleaseRequest(TerminalDisposition disposition, String reasonCode, String errorSummary) {
+        this(disposition, reasonCode, errorSummary, null);
+    }
 
     public static ReleaseRequest completed() {
         return new ReleaseRequest(TerminalDisposition.COMPLETED, null, null);
@@ -19,6 +30,11 @@ public record ReleaseRequest(TerminalDisposition disposition, String reasonCode,
      */
     public static ReleaseRequest yielded(String reasonCode, String errorSummary) {
         return new ReleaseRequest(TerminalDisposition.YIELD, reasonCode, errorSummary);
+    }
+
+    /** A yield claimable again only from {@code notBefore} on: a {@link ClaimCheck} hold (2026-12-04). */
+    public static ReleaseRequest heldUntil(String reasonCode, Instant notBefore) {
+        return new ReleaseRequest(TerminalDisposition.YIELD, reasonCode, null, notBefore);
     }
 
     public static ReleaseRequest failedTerminal(String reasonCode, String errorSummary) {

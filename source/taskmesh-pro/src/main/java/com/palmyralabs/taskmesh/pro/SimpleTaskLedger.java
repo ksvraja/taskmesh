@@ -17,6 +17,7 @@ import com.palmyralabs.taskmesh.api.RenewOutcome;
 import com.palmyralabs.taskmesh.api.RetryPolicy;
 import com.palmyralabs.taskmesh.api.TaskLedger;
 import com.palmyralabs.taskmesh.api.TaskRef;
+import com.palmyralabs.taskmesh.engine.AbstractTaskLedger;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
@@ -51,7 +52,7 @@ import java.util.List;
  *
  */
 @RequiredArgsConstructor
-public class SimpleTaskLedger implements ClaimStrategy, TaskLedger {
+public class SimpleTaskLedger extends AbstractTaskLedger {
 
     private final TmTaskRepository taskRepository;
     private final TmInFlightRepository inFlightRepository;
@@ -113,13 +114,13 @@ public class SimpleTaskLedger implements ClaimStrategy, TaskLedger {
     }
 
     @Override
-    public ReleaseOutcome release(TaskRef taskRef, ReleaseRequest request) {
-        return switch (request.disposition()) {
-            case COMPLETED -> terminalRelease(taskRef, TaskStatus.COMPLETED, request);
-            case FAILED_TERMINAL -> terminalRelease(taskRef, TaskStatus.FAILED, request);
-            case RETRY -> retryRelease(taskRef, request);
-            case YIELD -> yieldRelease(taskRef);
-        };
+    protected ReleaseOutcome completedRelease(TaskRef taskRef, ReleaseRequest request) {
+        return terminalRelease(taskRef, TaskStatus.COMPLETED, request);
+    }
+
+    @Override
+    protected ReleaseOutcome failedRelease(TaskRef taskRef, ReleaseRequest request) {
+        return terminalRelease(taskRef, TaskStatus.FAILED, request);
     }
 
     private ReleaseOutcome terminalRelease(TaskRef taskRef, TaskStatus terminalStatus, ReleaseRequest request) {
@@ -150,7 +151,8 @@ public class SimpleTaskLedger implements ClaimStrategy, TaskLedger {
      * check gave. {@code attempt_count} is never touched here — only an
      * operator {@code rerun} moves the outer counter.
      */
-    private ReleaseOutcome retryRelease(TaskRef taskRef, ReleaseRequest request) {
+    @Override
+    protected ReleaseOutcome retryRelease(TaskRef taskRef, ReleaseRequest request) {
         Instant now = Instant.now();
         // Hot row first, then cold in the exhaustion branch — same single lock order as
         // terminalRelease, for the same reason.
@@ -187,9 +189,12 @@ public class SimpleTaskLedger implements ClaimStrategy, TaskLedger {
      * (that is what the distinct status is for). Fenced by {@code node_id}
      * like every other release.
      */
-    private ReleaseOutcome yieldRelease(TaskRef taskRef) {
+    @Override
+    protected ReleaseOutcome yieldRelease(TaskRef taskRef, Instant claimableAt) {
+        // Truncated to the column's precision: a value rounded up on store could lie in the future.
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         int fenced = inFlightRepository.markYielded(taskRef.taskType(), taskRef.taskId(),
-                nodeInfoProvider.nodeId(), Instant.now());
+                nodeInfoProvider.nodeId(), now, claimableAt != null ? claimableAt : now);
         return fenced == 1 ? ReleaseOutcome.OK : ReleaseOutcome.LOST_OWNERSHIP;
     }
 

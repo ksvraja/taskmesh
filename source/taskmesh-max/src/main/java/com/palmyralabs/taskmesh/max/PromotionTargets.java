@@ -6,14 +6,12 @@ import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.Set;
 
-import com.palmyralabs.taskmesh.api.PartitionWeights;
-
 /**
  * Each partition's share of this node's in-flight window, for one promotion pass (2026-12-02).
  *
  * <ul>
  * <li><b>target</b> = what the partition drains in the window's high horizon
- *     ({@code rate x seconds}, 40 s x X), never below {@code 2 x} what it may run at once. An
+ *     ({@code rate x seconds}, 40 s x X), never below {@link #FLOOR}. An
  *     absolute amount, not a share: one slow partition gets a small target even when it is the
  *     only one measured. A partition whose rate is not known yet has no target.</li>
  * <li><b>counted</b>: rows beyond a partition's target do not count towards the window, so slow
@@ -25,8 +23,8 @@ import com.palmyralabs.taskmesh.api.PartitionWeights;
  */
 final class PromotionTargets {
 
-    /** Running slots assumed for an uncapped partition when computing its floor. */
-    static final int UNCAPPED_FLOOR_RUNNING = 4;
+    /** The least target a measured partition gets (two of the four running slots once assumed per partition). */
+    static final int FLOOR = 8;
 
     private final Map<String, Long> inFlight;
     private final Map<String, Long> target = new HashMap<>();
@@ -34,7 +32,7 @@ final class PromotionTargets {
     private final String taskType;
 
     PromotionTargets(String taskType, Map<String, Long> inFlight, PartitionDrainRates rates,
-                     double horizonSeconds, PartitionWeights weights, Set<String> held) {
+                     double horizonSeconds, Set<String> held) {
         this.taskType = taskType;
         this.inFlight = new HashMap<>(inFlight);
         this.held = held;
@@ -43,10 +41,7 @@ final class PromotionTargets {
             if (r.isEmpty()) {
                 continue;
             }
-            String[] tp = split(key);
-            int cap = weights.maxRunning(tp[0], tp[1]);
-            long floor = 2L * (cap == Integer.MAX_VALUE ? UNCAPPED_FLOOR_RUNNING : Math.max(1, cap));
-            target.put(key, Math.max(floor, (long) Math.ceil(r.getAsDouble() * horizonSeconds)));
+            target.put(key, Math.max(FLOOR, (long) Math.ceil(r.getAsDouble() * horizonSeconds)));
         }
     }
 

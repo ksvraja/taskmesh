@@ -16,6 +16,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
+import com.palmyralabs.taskmesh.api.TaskRef;
+
 
 /**
  * The partitioned execution queue (2026-12-03):
@@ -53,8 +55,11 @@ import java.util.concurrent.locks.ReentrantLock;
  */
 final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements BlockingQueue<Runnable> {
 
-    /** A partition counts towards the pool while it took a task within this many cycles. */
+    /** A partition counts towards the pool while it took a task within this many cycles (default). */
     static final int LIVE_CYCLES = 2;
+
+    /** Cycles in the live window: about 30 s of the caller's cycle (2026-12-04: the cycle is 5 s). */
+    private volatile int liveCycles = LIVE_CYCLES;
 
     /** The worker's partition — the design's {@code _taskmesh_partition_key}. Null: none (parked or new). */
     private final ThreadLocal<Partition> taskmeshPartitionKey = new ThreadLocal<>();
@@ -127,12 +132,12 @@ final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements
         }
 
         /** Counts towards the pool: took a task lately, or has work or threads right now. */
-        boolean live() {
-            return active > 0 || !queue.isEmpty() || (taken > 0 && idleCycles < LIVE_CYCLES);
+        boolean live(int liveCycles) {
+            return active > 0 || !queue.isEmpty() || (taken > 0 && idleCycles < liveCycles);
         }
 
-        PartitionSnapshot snapshot() {
-            return new PartitionSnapshot(key, allotment, active, queue.size(), taken, saturated, live());
+        PartitionSnapshot snapshot(int liveCycles) {
+            return new PartitionSnapshot(key, allotment, active, queue.size(), taken, saturated, live(liveCycles));
         }
     }
 
@@ -398,7 +403,7 @@ final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements
                 p.idleCycles = p.taken != p.takenAtLastCycle || p.active > 0 ? 0 : p.idleCycles + 1;
                 p.takenAtLastCycle = p.taken;
                 p.saturated = p.active >= p.allotment;
-                if (p.live()) {
+                if (p.live(liveCycles)) {
                     sumLive += p.allotment;
                     liveCount++;
                 }
@@ -409,6 +414,107 @@ final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements
         } finally {
             lock.unlock();
         }
+    }
+
+    /** Whether the partition filled its allotment since its last growth (2026-12-05). */
+    boolean saturated(String key) {
+        lock.lock();
+        try {
+            Partition p = partitions.get(key);
+            return p != null && p.saturated;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Threads the partition could still be granted under {@code cap} and its own maximum (2026-12-05). */
+    int growthRoom(String key, int cap) {
+        lock.lock();
+        try {
+            int sumLive = 0;
+            for (Partition q : partitions.values()) {
+                if (q.live(liveCycles)) {
+                    sumLive += q.allotment;
+                }
+            }
+            Partition p = partitions.get(key);
+            int own = maxAllotment - (p == null ? initialAllotment : p.allotment);
+            return Math.max(0, Math.min(own, cap - sumLive));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Sets the live window in cycles (at least 1). */
+    void setLiveCycles(int cycles) {
+        this.liveCycles = Math.max(1, cycles);
+    }
+
+    /**
+     * One partition's step, applied now (2026-12-04: on a pressure block's close), without ageing the
+     * others: a cut removes that many (never below the minimum); growth adds only if the partition
+     * filled its allotment since the last cycle, and only into the room under {@code cap}. A partition
+     * not seen yet starts at the initial allotment. Returns the allotment after the step.
+     */
+    int stepOne(String key, int step, int cap) {
+        lock.lock();
+        try {
+            Partition p = partitions.computeIfAbsent(key, k -> new Partition(k, initialAllotment));
+            if (step < 0) {
+                p.allotment = Math.max(minAllotment, p.allotment + step);
+            } else if (step > 0 && p.saturated) {
+                Map<String, Integer> grants = growthGrants(Map.of(key, step), cap);
+                int g = grants.getOrDefault(key, 0);
+                if (g > 0) {
+                    p.allotment = Math.min(maxAllotment, p.allotment + g);
+                    p.saturated = p.active >= p.allotment;   // it must fill the new allotment before the next
+                }
+            }
+            available.signalAll();
+            return p.allotment;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** A partition's allotment, or the initial one if it has not been seen. */
+    int allotment(String key) {
+        lock.lock();
+        try {
+            Partition p = partitions.get(key);
+            return p == null ? initialAllotment : p.allotment;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** A partition's running tasks. */
+    int active(String key) {
+        lock.lock();
+        try {
+            Partition p = partitions.get(key);
+            return p == null ? 0 : p.active;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Running tasks over every partition. */
+    int activeTotal() {
+        lock.lock();
+        try {
+            int n = 0;
+            for (Partition p : partitions.values()) {
+                n += p.active;
+            }
+            return n;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    int minAllotment() {
+        return minAllotment;
     }
 
     /**
@@ -423,7 +529,7 @@ final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements
         int sumLive = 0;
         List<Partition> growers = new ArrayList<>();
         for (Partition p : partitions.values()) {
-            if (p.live()) {
+            if (p.live(liveCycles)) {
                 sumLive += p.allotment;
             }
             if (steps.getOrDefault(p.key, 0) > 0 && p.saturated) {
@@ -433,7 +539,7 @@ final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements
         // Shrinks this cycle free room for growth in the same cycle.
         for (Partition p : partitions.values()) {
             int step = steps.getOrDefault(p.key, 0);
-            if (step < 0 && p.live()) {
+            if (step < 0 && p.live(liveCycles)) {
                 sumLive -= p.allotment - Math.max(minAllotment, p.allotment + step);
             }
         }
@@ -486,7 +592,7 @@ final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements
         lock.lock();
         try {
             List<PartitionSnapshot> out = new ArrayList<>(partitions.size());
-            partitions.values().forEach(p -> out.add(p.snapshot()));
+            partitions.values().forEach(p -> out.add(p.snapshot(liveCycles)));
             return out;
         } finally {
             lock.unlock();
@@ -532,6 +638,33 @@ final class PartitionedExecutionQueue extends AbstractQueue<Runnable> implements
             }
             totalQueued = 0;
             notFull.signalAll();
+            return out;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Removes the queued tasks {@code which} selects (a held partition's, 2026-12-04). They were never
+     * claimed, so their rows stay as they are in the store, nothing charged.
+     */
+    List<PartitionedTask> removeQueuedIf(java.util.function.Predicate<TaskRef> which) {
+        List<PartitionedTask> out = new ArrayList<>();
+        lock.lock();
+        try {
+            for (Partition p : partitions.values()) {
+                p.queue.removeIf(task -> {
+                    if (which.test(task.taskRef())) {
+                        out.add(task);
+                        return true;
+                    }
+                    return false;
+                });
+            }
+            if (!out.isEmpty()) {
+                totalQueued -= out.size();
+                notFull.signalAll();
+            }
             return out;
         } finally {
             lock.unlock();

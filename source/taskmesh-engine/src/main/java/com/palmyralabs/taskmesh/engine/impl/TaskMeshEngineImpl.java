@@ -7,7 +7,9 @@ import com.palmyralabs.taskmesh.api.AuditEvent;
 import com.palmyralabs.taskmesh.api.AuditEventSink;
 import com.palmyralabs.taskmesh.api.BacklogPromoter;
 import com.palmyralabs.taskmesh.api.DuplicateEnqueueException;
+import com.palmyralabs.taskmesh.api.ClaimCheck;
 import com.palmyralabs.taskmesh.api.ClaimOutcome;
+import com.palmyralabs.taskmesh.api.ClaimVerdict;
 import com.palmyralabs.taskmesh.api.ClaimStrategy;
 import com.palmyralabs.taskmesh.api.Classification;
 import com.palmyralabs.taskmesh.api.FailureClassifier;
@@ -25,6 +27,7 @@ import com.palmyralabs.taskmesh.api.PayloadProviderFactory;
 import com.palmyralabs.taskmesh.api.ProcessorRegistry;
 import com.palmyralabs.taskmesh.api.ReleaseOutcome;
 import com.palmyralabs.taskmesh.api.ReleaseRequest;
+import com.palmyralabs.taskmesh.api.RetryPolicy;
 import com.palmyralabs.taskmesh.api.TaskLedger;
 import com.palmyralabs.taskmesh.api.TaskProcessor;
 import com.palmyralabs.taskmesh.api.TaskRef;
@@ -89,6 +92,14 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
     private final PayloadProviderFactory payloadProviderFactory;
     private final SchedulingConfig schedulingConfig;
     private final TransactionRunner transactionRunner;
+
+    /** The application's say over each claimed task before it runs (2026-12-04); NONE runs everything. */
+    private volatile ClaimCheck claimCheck = ClaimCheck.NONE;
+    /** Receives every task's pressure readings (2026-12-04). */
+    private volatile com.palmyralabs.taskmesh.api.PressureSink pressureSink =
+            com.palmyralabs.taskmesh.api.PressureSink.NONE;
+    /** Gives the earliest a held task may be claimed again: the retry policy's first backoff. */
+    private volatile RetryPolicy holdFloorPolicy;
 
     private final FifoPriorityQueueImpl executionQueue;
     private final ThreadPoolExecutor workerPool;
@@ -217,6 +228,20 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
         // already be alive to pick anything up.
         executor.prestartAllCoreThreads();
         return executor;
+    }
+
+    /**
+     * Installs the application's {@link ClaimCheck} (null restores {@link ClaimCheck#NONE}) and the
+     * retry policy whose first backoff is the shortest hold (null: {@link #FALLBACK_HOLD_FLOOR}).
+     */
+    public void setClaimCheck(ClaimCheck claimCheck, RetryPolicy holdFloorPolicy) {
+        this.claimCheck = claimCheck == null ? ClaimCheck.NONE : claimCheck;
+        this.holdFloorPolicy = holdFloorPolicy;
+    }
+
+    /** Installs the sink for every task's pressure readings (null restores the no-op sink). */
+    public void setPressureSink(com.palmyralabs.taskmesh.api.PressureSink sink) {
+        this.pressureSink = sink == null ? com.palmyralabs.taskmesh.api.PressureSink.NONE : sink;
     }
 
     /** Phase 0 — startup. */
@@ -565,7 +590,7 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
             if (pauseController.isPauseRequested()) {
                 return;
             }
-            delay[0] = lane.poll(Instant.now(), this::submitToLane);
+            delay[0] = lane.poll(Instant.now(), this::submitToLane, inFlightSet::remove);
         }).run();
         if (shutdownRequested) {
             return;
@@ -635,6 +660,12 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
     private static final String RETRY_BUDGET_EXHAUSTED = "RETRY_BUDGET_EXHAUSTED";
     /** Reason code of a confirmed yield (2026-12-02); the processor's message travels as the summary. */
     private static final String YIELDED = "YIELDED";
+    /** Reason code of a task a {@link ClaimCheck} held (2026-12-04). */
+    private static final String HELD = "HELD";
+    /** Reason code of a task a {@link ClaimCheck} cancelled (2026-12-04). */
+    static final String CANCELLED = "CANCELLED";
+    /** The shortest hold when no retry policy was given to measure it by. */
+    static final java.time.Duration FALLBACK_HOLD_FLOOR = java.time.Duration.ofMinutes(1);
 
     /**
      * One execution of one task: claim, then run, then record the outcome. Each scenario is its own
@@ -698,6 +729,22 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
         DefaultTaskContext ctx = new DefaultTaskContext(taskRef, counters,
                 payloadProviderFactory.getProvider(taskRef.taskType()), heartbeatStrategy, pauseController,
                 () -> shutdownRequested, transactionRunner, schedulingConfig.getRenewIntervalMillis());
+        ctx.setPressureSink(pressureSink);
+        ClaimCheck check = claimCheck;
+        if (check != ClaimCheck.NONE) {
+            switch (verdict(check, ctx)) {
+                case HOLD -> {
+                    hold(taskRef, counters, check, processor, ctx);
+                    return;
+                }
+                case CANCEL -> {
+                    cancel(taskRef, counters, processor, ctx);
+                    return;
+                }
+                case CONTINUE -> {
+                }
+            }
+        }
         history(taskRef, counters, HistoryEventType.STARTED, null);
         Instant startedAt = Instant.now();
         try {
@@ -730,6 +777,59 @@ public class TaskMeshEngineImpl implements TaskMeshEngine {
             jvmError(taskRef, counters, error, processor, ctx);
             throw error; // cleanup done — let it surface on the worker thread
         }
+    }
+
+    /** The check's verdict; a throwing or null answer runs the task (a broken check never stops work). */
+    private ClaimVerdict verdict(ClaimCheck check, DefaultTaskContext ctx) {
+        try {
+            ClaimVerdict verdict = check.check(ctx);
+            return verdict == null ? ClaimVerdict.CONTINUE : verdict;
+        } catch (RuntimeException e) {
+            log.warn("ClaimCheck failed for {}; running it", ctx.taskRef(), e);
+            return ClaimVerdict.CONTINUE;
+        }
+    }
+
+    /**
+     * HOLD (2026-12-04): handed back as yielded, so the retry this claim charged stands and the claim
+     * that picks it back up is free, claimable again at the check's time but never before the retry
+     * policy's first backoff from now. Not terminal; a {@code HELD} history event records it.
+     */
+    private void hold(TaskRef taskRef, AttemptCounters counters, ClaimCheck check, TaskProcessor processor,
+                      DefaultTaskContext ctx) {
+        Instant until = holdUntil(check, ctx);
+        ReleaseOutcome outcome = releaseAndNotify(taskRef, ReleaseRequest.heldUntil(HELD, until), counters,
+                processor, ctx);
+        if (outcome == ReleaseOutcome.LOST_OWNERSHIP) {
+            ownershipLost(taskRef, counters, HELD);
+            return;
+        }
+        history(taskRef, counters, HistoryEventType.HELD, "until " + until);
+    }
+
+    /** The check's time, raised to the floor; a null or throwing answer gets the floor. */
+    private Instant holdUntil(ClaimCheck check, DefaultTaskContext ctx) {
+        RetryPolicy policy = holdFloorPolicy;
+        Instant floor = policy != null ? policy.nextRetryAt(1) : Instant.now().plus(FALLBACK_HOLD_FLOOR);
+        try {
+            Instant asked = check.nextRetryAt(ctx);
+            return asked != null && asked.isAfter(floor) ? asked : floor;
+        } catch (RuntimeException e) {
+            log.warn("ClaimCheck.nextRetryAt failed for {}; holding it until {}", ctx.taskRef(), floor, e);
+            return floor;
+        }
+    }
+
+    /** CANCEL (2026-12-04): FAILED with reason {@code CANCELLED}; onTerminal runs, no incident. */
+    private void cancel(TaskRef taskRef, AttemptCounters counters, TaskProcessor processor, DefaultTaskContext ctx) {
+        ReleaseOutcome outcome = releaseAndNotify(taskRef,
+                ReleaseRequest.failedTerminal(CANCELLED, "Cancelled by the claim check"), counters, processor, ctx);
+        if (outcome == ReleaseOutcome.LOST_OWNERSHIP) {
+            ownershipLost(taskRef, counters, CANCELLED);
+            return;
+        }
+        history(taskRef, counters, HistoryEventType.FAILED, CANCELLED);
+        metricsReporter.taskFailed(taskRef.taskType(), CANCELLED);
     }
 
     private void completed(TaskRef taskRef, AttemptCounters counters, TaskProcessor processor,
